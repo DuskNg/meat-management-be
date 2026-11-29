@@ -4,7 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
-const { uploadToCloudinary } = require('../utils/cloudinary');
+const { uploadToCloudStorage } = require('../utils/cloudStorage');
 const { emitWorkspaceEvent } = require('../utils/socket');
 const {
   parseStaffSubmission,
@@ -126,7 +126,7 @@ const verifyLinkPin = async (req, res, next) => {
 };
 
 /**
- * Nhân viên gửi hàng loạt ảnh hóa đơn / video (Tối ưu siêu tốc: lưu trữ cục bộ tức thì -> phản hồi nhân viên ngay -> upload Cloudinary & AI chạy ngầm)
+ * Nhân viên gửi hàng loạt ảnh hóa đơn / video (Tối ưu siêu tốc: lưu trữ cục bộ tức thì -> phản hồi nhân viên ngay -> upload Cloudflare R2 & AI chạy ngầm)
  */
 // Hàng đợi điều phối phân tích AI ngầm (Giới hạn tối đa 2 luồng đồng thời để chống tràn RAM OOM trên Render và tránh Gemini Rate Limit khi nhân viên gửi 50-100 ảnh/video cùng lúc)
 const aiParseQueue = [];
@@ -267,12 +267,12 @@ const submitBatchFromStaff = async (req, res, next) => {
         }
       }
 
-      // BƯỚC QUAN TRỌNG NHẤT: Tải thẳng lên Cloudflare R2 / Cloudinary TRƯỚC KHI lưu DB và phản hồi client
+      // BƯỚC QUAN TRỌNG NHẤT: Tải thẳng lên Cloudflare R2 TRƯỚC KHI lưu DB và phản hồi client
       // Đảm bảo 100% tệp đã nằm vĩnh viễn trên đám mây, không bao giờ bị mất khi server Render restart!
       const uploadSource = (savedFilePath && fs.existsSync(savedFilePath)) ? savedFilePath : fileData;
       if (uploadSource && (typeof uploadSource !== 'string' || !uploadSource.startsWith('http'))) {
         try {
-          const uploadRes = await uploadToCloudinary(uploadSource, {
+          const uploadRes = await uploadToCloudStorage(uploadSource, {
             filePath: savedFilePath,
             folder: `meat_manager/${userId}/staff_submissions`,
             resource_type: isVideo ? 'video' : 'image',
@@ -828,8 +828,8 @@ const approveStaffSubmission = async (req, res, next) => {
       .replace(/[-–—:\s]*\[[^\]]*(?:dọn dẹp|cloudinary|không xem được|ảnh\/video đã tự động)[^\]]*\]/gi, '')
       .trim();
 
-    // ─── SYNC CLOUDINARY TRƯỚC KHI APPROVE ───────────────────────────────────
-    // Nếu fileUrl vẫn còn là link /uploads/ cục bộ (Cloudinary chưa kịp upload xong
+    // ─── SYNC CLOUDFLARE R2 TRƯỚC KHI APPROVE ───────────────────────────────────
+    // Nếu fileUrl vẫn còn là link /uploads/ cục bộ (Cloudflare R2 chưa kịp upload xong
     // trong background), chủ động upload ngay tại đây trước khi tạo TransactionInvoice.
     // Điều này ngăn race condition: approve xảy ra SAU khi background job chạy →
     // TransactionInvoice lưu local URL → portal phát video bị lỗi ERR_FORMAT_NOT_SUPPORTED.
@@ -841,7 +841,7 @@ const approveStaffSubmission = async (req, res, next) => {
         const diskPath = path.join(__dirname, '../../', relativePath);
         if (fs.existsSync(diskPath)) {
           const isVideoFile = submission.fileType === 'VIDEO' || /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(diskPath);
-          const uploadRes = await uploadToCloudinary(diskPath, {
+          const uploadRes = await uploadToCloudStorage(diskPath, {
             filePath: diskPath,
             folder: `meat_manager/${userId}/staff_submissions`,
             resource_type: isVideoFile ? 'video' : 'image',
@@ -849,18 +849,18 @@ const approveStaffSubmission = async (req, res, next) => {
           if (uploadRes && uploadRes.secure_url) {
             approvedFileUrl = uploadRes.secure_url;
             submission.fileUrl = approvedFileUrl; // Cập nhật biến trong bộ nhớ để các khối bên dưới sử dụng
-            // Cập nhật lại staffSubmission với Cloudinary URL vừa upload
+            // Cập nhật lại staffSubmission với Cloudflare R2 URL vừa upload
             await prisma.staffSubmission.update({
               where: { id: submission.id },
               data: { fileUrl: approvedFileUrl },
             });
-            console.log(`[APPROVE_SYNC] Upload Cloudinary thành công trước khi approve: ${approvedFileUrl}`);
+            console.log(`[APPROVE_SYNC] Upload Cloudflare R2 thành công trước khi approve: ${approvedFileUrl}`);
           }
         }
       } catch (syncErr) {
         // Không được để lỗi sync chặn quá trình approve đơn
         // Tiếp tục với local URL và phần reactive fix (InvoiceImageViewerModal) sẽ xử lý sau
-        console.warn('[APPROVE_SYNC] Không thể upload Cloudinary trước khi approve, dùng local URL tạm:', syncErr.message);
+        console.warn('[APPROVE_SYNC] Không thể upload Cloudflare R2 trước khi approve, dùng local URL tạm:', syncErr.message);
       }
     }
     // ─────────────────────────────────────────────────────────────────────────
@@ -923,6 +923,8 @@ const approveStaffSubmission = async (req, res, next) => {
       (finalNote && (
         finalNote.includes('[Trả lại hàng]') ||
         finalNote.includes('[Trả hàng]') ||
+        finalNote.includes('[NHẬP]') ||
+        finalNote.includes('[TRẢ]') ||
         /(trả hàng|gửi về|trả về|trả lại)/i.test(finalNote) ||
         (!isSupplierTarget && /(?:nhập hàng|nhap hang|nhập thịt|nhap thit)/i.test(finalNote))
       ))
@@ -1071,8 +1073,9 @@ const approveStaffSubmission = async (req, res, next) => {
         );
 
         let cleanExtraNote = (finalNote || '')
-          .replace(/\[Trả lại hàng\]|\[Trả hàng nhanh\]|\[Trả hàng\]|\[Nhập hàng\]/gi, '')
+          .replace(/\[Trả lại hàng\]|\[Trả hàng nhanh\]|\[Trả hàng\]|\[Nhập hàng\]|\[NHẬP\]|\[TRẢ\]/gi, '')
           .replace(/^Trả hàng nhanh\s*[:-]?\s*/gi, '')
+          .replace(/(?:^|[-–—:\s]+)(?:NHẬP HÀNG|NHAP HANG)\s*$/gi, '')
           .trim();
 
         // Cắt bỏ phần danh sách món cũ nếu note cũ có ngoặc tròn
@@ -1080,30 +1083,39 @@ const approveStaffSubmission = async (req, res, next) => {
           const lastParen = cleanExtraNote.lastIndexOf(')');
           cleanExtraNote = cleanExtraNote.substring(lastParen + 1).replace(/^[-–—:\s]+/, '').trim();
         }
+        cleanExtraNote = cleanExtraNote.replace(/^(?:NHẬP HÀNG|NHAP HANG)\s*[-–—:\s]*/gi, '').trim();
 
-        // BẮT BUỘC: Nếu là đơn Nhập hàng -> đảm bảo có text "NHẬP HÀNG" ở ghi chú
-        if (isImportOrder) {
-          if (!/nhập hàng|nhap hang/i.test(cleanExtraNote)) {
-            cleanExtraNote = cleanExtraNote ? `NHẬP HÀNG - ${cleanExtraNote}` : 'NHẬP HÀNG';
-          }
-        }
+        const noteTag = isImportOrder ? '[NHẬP]' : '[TRẢ]';
 
         if (isQuickOrder) {
-          returnNote = cleanExtraNote ? `[Trả lại hàng] Trả hàng nhanh - ${cleanExtraNote}` : `[Trả lại hàng] Trả hàng nhanh`;
+          returnNote = cleanExtraNote ? `${noteTag} Trả hàng nhanh - ${cleanExtraNote}` : `${noteTag} Trả hàng nhanh`;
         } else {
-          // Chuẩn bị danh sách thịt chi tiết chuẩn format hệ thống: "1.5kg Bắp bò (300.000), 2kg Nạc (200.000)"
+          // Chuẩn bị danh sách thịt chi tiết chuẩn format gọn: "3kg Diềm bò x 210"
           const itemsDesc = finalItems
             .map((it) => {
-              const q = it.quantity != null && it.quantity !== '' && parseFloat(it.quantity) > 0 ? `${it.quantity}kg ` : '';
+              const qtyNum = it.quantity != null && it.quantity !== '' ? parseFloat(it.quantity) : 0;
+              const q = qtyNum > 0 ? `${it.quantity}kg ` : '';
               const n = it.rawName || 'Thịt';
-              const amtNum = it.amount != null && it.amount !== '' ? Math.round(it.amount) : Math.round((parseFloat(it.quantity) || 0) * (parseFloat(it.price) || 0));
-              const a = amtNum > 0 ? `(${new Intl.NumberFormat('vi-VN').format(amtNum)})` : '';
-              return `${q}${n} ${a}`.trim();
+              const amtNum = it.amount != null && it.amount !== '' ? Math.round(it.amount) : Math.round(qtyNum * (parseFloat(it.price) || 0));
+              let unitPrice = it.price != null && it.price !== '' ? Math.round(parseFloat(it.price)) : 0;
+              if (unitPrice <= 0 && qtyNum > 0 && amtNum > 0) {
+                unitPrice = Math.round(amtNum / qtyNum);
+              }
+              let pricePart = '';
+              if (unitPrice > 0) {
+                const shortPrice = unitPrice >= 1000 && unitPrice % 1000 === 0
+                  ? String(unitPrice / 1000)
+                  : new Intl.NumberFormat('vi-VN').format(unitPrice);
+                pricePart = ` x ${shortPrice}`;
+              } else if (amtNum > 0) {
+                pricePart = ` (${new Intl.NumberFormat('vi-VN').format(amtNum)})`;
+              }
+              return `${q}${n}${pricePart}`.trim();
             })
             .filter(Boolean)
             .join(', ');
 
-          returnNote = cleanExtraNote ? `[Trả lại hàng] ${itemsDesc} - ${cleanExtraNote}` : `[Trả lại hàng] ${itemsDesc}`;
+          returnNote = cleanExtraNote ? `${noteTag} ${itemsDesc} - ${cleanExtraNote}` : `${noteTag} ${itemsDesc}`;
         }
 
         // 1. Kiểm tra xem submission này trước đó đã có Transaction hay Payment chưa để cập nhật hoặc tạo mới
@@ -1214,6 +1226,7 @@ const approveStaffSubmission = async (req, res, next) => {
                 date: finalDate,
                 imageUrl: submission.fileUrl,
                 note: returnInvNote,
+                hasSignature: submission.hasSignature ?? null,
               },
             });
           } else {
@@ -1225,6 +1238,7 @@ const approveStaffSubmission = async (req, res, next) => {
                 date: finalDate,
                 imageUrl: submission.fileUrl,
                 note: returnInvNote,
+                hasSignature: submission.hasSignature ?? null,
               },
             });
           }
@@ -1316,6 +1330,7 @@ const approveStaffSubmission = async (req, res, next) => {
                 date: finalDate,
                 imageUrl: submission.fileUrl,
                 note: submission.senderName ? `Nhân viên gửi: ${submission.senderName}` : 'Hóa đơn nhân viên',
+                hasSignature: submission.hasSignature ?? null,
               },
             });
           }
@@ -1828,7 +1843,7 @@ const reparseStaffSubmission = async (req, res, next) => {
         // Nếu file cục bộ vẫn còn trên đĩa -> tự động đẩy lên Cloudflare R2 vĩnh viễn trước khi quét lại AI
         try {
           const isVideoFile = submission.fileType === 'VIDEO' || /\.(mp4|mov|webm|avi|mkv)$/i.test(diskPath);
-          const uploadRes = await uploadToCloudinary(diskPath, {
+          const uploadRes = await uploadToCloudStorage(diskPath, {
             filePath: diskPath,
             folder: `meat_manager/${userId}/staff_submissions`,
             resource_type: isVideoFile ? 'video' : 'image',
@@ -1941,7 +1956,7 @@ const batchReparseErrorSubmissions = async (req, res, next) => {
 };
 
 /**
- * Đồng bộ hoặc tải tệp video/ảnh cục bộ lên Cloudinary theo yêu cầu chủ buôn
+ * Đồng bộ hoặc tải tệp video/ảnh cục bộ lên Cloudflare R2 theo yêu cầu chủ buôn
  */
 const syncCloudSubmission = async (req, res, next) => {
   try {
@@ -1956,7 +1971,7 @@ const syncCloudSubmission = async (req, res, next) => {
       throw new NotFoundError('Không tìm thấy lượt nộp hóa đơn/video.');
     }
 
-    // Nếu đã có link Cloudinary hoặc HTTP/HTTPS
+    // Nếu đã có link Cloudflare R2 hoặc HTTP/HTTPS
     if (submission.fileUrl && (submission.fileUrl.startsWith('http://') || submission.fileUrl.startsWith('https://'))) {
       return res.json({
         success: true,
@@ -1972,7 +1987,7 @@ const syncCloudSubmission = async (req, res, next) => {
 
       if (fs.existsSync(diskPath)) {
         const isVideo = submission.fileType === 'VIDEO' || /\.(mp4|mov|webm|avi|mkv)$/i.test(diskPath);
-        const uploadRes = await uploadToCloudinary(diskPath, {
+        const uploadRes = await uploadToCloudStorage(diskPath, {
           filePath: diskPath,
           folder: `meat_manager/${userId}/staff_submissions`,
           resource_type: isVideo ? 'video' : 'image',

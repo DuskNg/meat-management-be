@@ -2,19 +2,19 @@
 import { describe, it, expect } from 'vitest';
 require('../src/index');
 const { isR2Configured, uploadToR2, deleteFromR2 } = require('../src/utils/r2');
-const { isCloudinaryConfigured, uploadToCloudinary } = require('../src/utils/cloudinary');
+const { isCloudStorageConfigured, uploadToCloudStorage } = require('../src/utils/cloudStorage');
 
 describe('Luồng Nghiệp Vụ: Tích Hợp Lưu Trữ Đám Mây Cloudflare R2', () => {
   it('1. Kiểm tra cấu hình Cloudflare R2: Phải nhận diện đầy đủ biến môi trường', () => {
     expect(typeof isR2Configured).toBe('function');
     // Khi chạy test, biến môi trường R2_ACCOUNT_ID đã được nạp
-    expect(isCloudinaryConfigured()).toBe(true);
+    expect(isCloudStorageConfigured()).toBe(true);
   });
 
-  it('2. uploadToCloudinary tự động chuyển tiếp sang Cloudflare R2 khi R2 đã cấu hình', async () => {
+  it('2. uploadToCloudStorage tự động chuyển tiếp sang Cloudflare R2 khi R2 đã cấu hình', async () => {
     // 1 ảnh pixel 1x1 base64
     const sampleImageBase64 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-    const uploadRes = await uploadToCloudinary(sampleImageBase64, {
+    const uploadRes = await uploadToCloudStorage(sampleImageBase64, {
       folder: 'test_auto_unit',
     });
 

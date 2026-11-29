@@ -1192,7 +1192,7 @@ const fetchFileAsBase64 = async (url) => {
   let contentType = response.headers.get('content-type') || 'image/jpeg';
   let mimeType = contentType.split(';')[0];
 
-  // Kiểm tra Magic Bytes nhị phân của dữ liệu fetch từ Cloudinary / CDN
+  // Kiểm tra Magic Bytes nhị phân của dữ liệu fetch từ Cloudflare R2 / CDN
   if (buffer.length >= 8) {
     const tag = buffer.subarray(4, 8).toString('ascii');
     if (tag === 'ftyp' || tag === 'moov' || tag === 'mdat' || tag === 'wide') {
@@ -1245,7 +1245,18 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
     const [customers, products, suppliers, customerAiAliases, productAiAliases] = await Promise.all([
       prisma.customer.findMany({
         where: { userId, isActive: true },
-        select: { id: true, name: true, phone: true },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          portalLinkCustomers: {
+            select: {
+              portalLink: {
+                select: { name: true },
+              },
+            },
+          },
+        },
       }),
       prisma.product.findMany({
         where: { userId, isActive: true },
@@ -1495,6 +1506,7 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 - ĐẶC BIỆT CHÚ Ý CHỮ KÝ Ở CHÂN TRANG / ĐÁY HÓA ĐƠN:
   + Quan sát kỹ khu vực đáy hóa đơn (cuối trang): Thường có chữ ký người nhận / người giao hàng kèm tên viết tay bên dưới chữ ký.
   + Nếu phần đầu hóa đơn không ghi tên khách hoặc bị mờ, BẮT BUỘC trích xuất tên khách hàng từ chữ ký ở đáy trang để đối chiếu với danh bạ khách hàng quen.
+  + Đặt "has_signature": true nếu trên hóa đơn có chữ ký tay xác nhận của người nhận hàng (thường ở cuối/góc hóa đơn), ngược lại đặt "has_signature": false.
 - Ngày hóa đơn: Đọc định dạng DD/MM/YYYY. Bỏ qua nét gạch chéo khóa sổ.
 
 4. ĐƠN TRẢ HÀNG & PHIẾU NHẬP LÒ MỔ:
@@ -1547,6 +1559,7 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
             invoice_date: { type: 'STRING', nullable: true },
             is_return: { type: 'BOOLEAN', nullable: true },
             is_import: { type: 'BOOLEAN', nullable: true },
+            has_signature: { type: 'BOOLEAN', nullable: true },
             note: { type: 'STRING', nullable: true },
             // Khai báo để AI được phép trả về cờ đơn nợ nhanh (trước đây bị schema loại bỏ)
             is_quick_debt: { type: 'BOOLEAN', nullable: true },
@@ -3472,10 +3485,39 @@ if (!matchedCustomerId) {
         }
       }
 
+      // QUY TẮC ĐẶC THÙ CHO CÁC CƠ SỞ THUỘC NHÓM TRƯỜNG HOÀNG:
+      // Khi AI phân tích ra thịt vai (hoặc bị nhận nhầm sang "Lá vai") cho cơ sở trong nhóm Trường Hoàng,
+      // mặc định LUÔN LUÔN chuẩn hóa thành "Lạc vai", không phải "Lá vai".
+      const isTruongHoangCustomer = Boolean(
+        (matchedCustomer?.portalLinkCustomers || []).some((plc) =>
+          removeDiacritics((plc.portalLink?.name || '').toLowerCase()).includes('truong hoang')
+        ) ||
+        (matchedCustomer && removeDiacritics(matchedCustomer.name.toLowerCase()).includes('truong hoang')) ||
+        (customerNameToMatch && removeDiacritics(customerNameToMatch.toLowerCase()).includes('truong hoang')) ||
+        (cleanCustDetected && cleanCustDetected.includes('truong hoang'))
+      );
+
+      let forceLacVaiForTruongHoang = false;
+      if (isTruongHoangCustomer) {
+        const itemClean = removeDiacritics(normalizedName.toLowerCase());
+        if (
+          itemClean === 'la vai' ||
+          itemClean === 'vai' ||
+          itemClean === 'thit vai' ||
+          itemClean === 'vai bo' ||
+          itemClean === 'lac vai' ||
+          itemClean.includes('la vai') ||
+          ['vai', 'thit vai', 'vai bo', 'la vai', 'thit la vai', 'lac vai', 'thit lac vai'].includes(cleanLower)
+        ) {
+          normalizedName = 'Lạc vai';
+          forceLacVaiForTruongHoang = true;
+        }
+      }
+
       const cleanItemName = removeDiacritics(normalizedName.toLowerCase());
 
       // So khớp với danh mục sản phẩm của chủ buôn (ưu tiên số 1 từ điển AI tự học, sau đó đến matchProductByName)
-      const matchedProd = (learnedProductMatch && learnedProductMatch.product) ||
+      const matchedProd = (!forceLacVaiForTruongHoang && learnedProductMatch && learnedProductMatch.product) ||
         matchProductByName(cleanItemName, products, customerPriceMap, productAiAliases, frequentProductIds);
       const customPriceVal = matchedProd ? customerPriceMap.get(matchedProd.id) : null;
 
@@ -3606,6 +3648,7 @@ if (!matchedCustomerId) {
         detectedCustomerName: cleanDetectedCustomerName || detectedCustomerName,
         matchedCustomerId,
         note: submissionNote,
+        hasSignature: typeof parsedJson.has_signature === 'boolean' ? parsedJson.has_signature : null,
         rawAiResponse: JSON.stringify(parsedJson),
         aiError: aiErrorMsg,
       },

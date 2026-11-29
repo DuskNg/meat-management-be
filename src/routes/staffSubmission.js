@@ -44,7 +44,7 @@ router.post('/batch-reparse', authenticateToken, resolveWorkspace, staffSubmissi
 // Bác bỏ/xóa hóa đơn
 router.post('/:id/reject', authenticateToken, resolveWorkspace, staffSubmissionController.rejectStaffSubmission);
 
-// Đồng bộ video/ảnh lên đám mây Cloudinary
+// Đồng bộ video/ảnh lên đám mây Cloudflare R2
 router.post('/:id/sync-cloud', authenticateToken, resolveWorkspace, staffSubmissionController.syncCloudSubmission);
 
 // Quét lại bằng AI

@@ -3,7 +3,7 @@ const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
 const { logActivity } = require('../utils/activityLogger');
 const { emitWorkspaceEvent } = require('../utils/socket');
-const { isCloudinaryConfigured, uploadToCloudinary, deleteFromCloudinary } = require('../utils/cloudinary');
+const { isCloudStorageConfigured, uploadToCloudStorage, deleteFromCloudStorage } = require('../utils/cloudStorage');
 
 // Helper gửi socket event thông báo giao dịch / nợ khách hàng thay đổi
 const notifyCustomerUpdate = (userId, action, payload = {}) => {
@@ -59,9 +59,17 @@ const createTransaction = async (req, res, next) => {
       }
 
       let finalProductId = productId;
+      const isQuickDebtItem = Boolean(req.body.isQuickDebt || item.isQuickDebt);
 
-      // Nếu có tên sản phẩm được cung cấp (cho phép sửa hoặc tạo mới trên giao diện)
-      if (productName && productName.trim()) {
+      // Nếu là đơn nợ nhanh, luôn giữ nguyên sản phẩm ảo "Tiền hàng", không tạo loại thịt mới từ text mô tả
+      if (isQuickDebtItem) {
+        const tienHangProd = allUserProducts.find(
+          (p) => p.name.toLowerCase().replace(/\s+/g, '') === 'tiềnhàng'
+        );
+        if (tienHangProd) {
+          finalProductId = tienHangProd.id;
+        }
+      } else if (productName && productName.trim()) {
         const trimmedName = productName.trim();
         const normScanned = trimmedName.toLowerCase().replace(/\s+/g, '');
 
@@ -467,9 +475,17 @@ const updateTransaction = async (req, res, next) => {
       }
 
       let finalProductId = productId;
+      const isQuickDebtItem = Boolean(req.body.isQuickDebt || item.isQuickDebt);
 
-      // Nếu có tên sản phẩm được cung cấp (cho phép sửa hoặc tạo mới trên giao diện)
-      if (productName && productName.trim()) {
+      // Nếu là đơn nợ nhanh, luôn giữ nguyên sản phẩm ảo "Tiền hàng", không tạo loại thịt mới từ text mô tả
+      if (isQuickDebtItem) {
+        const tienHangProd = allUserProducts.find(
+          (p) => p.name.toLowerCase().replace(/\s+/g, '') === 'tiềnhàng'
+        );
+        if (tienHangProd) {
+          finalProductId = tienHangProd.id;
+        }
+      } else if (productName && productName.trim()) {
         const trimmedName = productName.trim();
         const normScanned = trimmedName.toLowerCase().replace(/\s+/g, '');
 
@@ -873,7 +889,7 @@ const uploadBatchInvoices = async (req, res, next) => {
       fs.mkdirSync(uploadsDir, { recursive: true });
     }
 
-    // Xử lý song song các tệp trong lô để tối ưu thời gian tải lên Cloudinary
+    // Xử lý song song các tệp trong lô để tối ưu thời gian tải lên Cloudflare R2
     const uploadPromises = items.map(async (item, index) => {
       const { customerId, date, imageBase64, note, transactionId, paymentId } = item;
 
@@ -940,12 +956,12 @@ const uploadBatchInvoices = async (req, res, next) => {
 
       let imageUrl = `/uploads/invoices/${fileName}`;
 
-      // Nếu đã cấu hình Cloudinary, tải ảnh/video lên đám mây và lưu link Cloudinary vĩnh viễn (res.cloudinary.com)
-      let cloudinaryFailed = false;
-      if (isCloudinaryConfigured()) {
+      // Nếu đã cấu hình Cloudflare R2, tải ảnh/video lên đám mây và lưu link Cloudflare R2 vĩnh viễn (res.cloudinary.com)
+      let cloudUploadFailed = false;
+      if (isCloudStorageConfigured()) {
         try {
           const dataUri = `data:${mimeType};base64,${cleanBase64}`;
-          const uploadRes = await uploadToCloudinary(dataUri, {
+          const uploadRes = await uploadToCloudStorage(dataUri, {
             folder: isVideo ? 'meat_invoices/videos' : 'meat_invoices',
             resource_type: isVideo ? 'video' : 'image',
           });
@@ -953,8 +969,8 @@ const uploadBatchInvoices = async (req, res, next) => {
             imageUrl = uploadRes.secure_url;
           }
         } catch (cloudErr) {
-          console.warn('[UPLOAD] Lỗi tải lên Cloudinary, giữ đường dẫn file máy chủ tạm:', cloudErr.message);
-          cloudinaryFailed = true;
+          console.warn('[UPLOAD] Lỗi tải lên Cloudflare R2, giữ đường dẫn file máy chủ tạm:', cloudErr.message);
+          cloudUploadFailed = true;
         }
       }
 
@@ -1045,7 +1061,7 @@ const uploadBatchInvoices = async (req, res, next) => {
 
     const savedInvoices = await Promise.all(uploadPromises);
 
-    // Nếu có hóa đơn nào Cloudinary thất bại lúc upload ban đầu → trigger retry ngay trong background
+    // Nếu có hóa đơn nào Cloudflare R2 thất bại lúc upload ban đầu → trigger retry ngay trong background
     // để tránh phụ thuộc hoàn toàn vào scheduler 3 phút (file có thể mất nếu server restart trước đó)
     setImmediate(async () => {
       const { recoverStuckSubmissions } = require('../schedulers/staffSubmissionRecoveryScheduler');
@@ -1101,19 +1117,13 @@ const deleteInvoiceImage = async (req, res, next) => {
       }
     } catch (_) {}
 
-    // Xóa file trên đám mây Cloudinary nếu được lưu trữ qua Cloudinary
-    if (isCloudinaryConfigured() && invoice.imageUrl && invoice.imageUrl.includes('res.cloudinary.com')) {
+    // Xóa file trên đám mây Cloudflare R2 nếu được lưu trữ qua Cloudflare R2
+    if (isCloudStorageConfigured() && invoice.imageUrl && invoice.imageUrl.startsWith('http')) {
       try {
-        const urlParts = invoice.imageUrl.split('/upload/');
-        if (urlParts.length === 2) {
-          const pathAfterUpload = urlParts[1].replace(/^v\d+\//, '');
-          const lastDotIdx = pathAfterUpload.lastIndexOf('.');
-          const publicId = lastDotIdx !== -1 ? pathAfterUpload.substring(0, lastDotIdx) : pathAfterUpload;
-          const isVideo = invoice.imageUrl.includes('/video/') || /\.(mp4|mov|webm|m4v)($|\?)/i.test(invoice.imageUrl);
-          await deleteFromCloudinary(publicId, { resource_type: isVideo ? 'video' : 'image' });
-        }
+        const isVideo = invoice.imageUrl.includes('/video/') || /\.(mp4|mov|webm|m4v)($|\?)/i.test(invoice.imageUrl);
+        await deleteFromCloudStorage(invoice.imageUrl, { resource_type: isVideo ? 'video' : 'image' });
       } catch (cErr) {
-        console.warn('[CLOUDINARY DELETE ERROR]', cErr.message);
+        console.warn('[CLOUD_STORAGE DELETE ERROR]', cErr.message);
       }
     }
 
@@ -1331,7 +1341,7 @@ const checkDebtExistence = async (req, res, next) => {
 };
 
 /**
- * Đồng bộ ảnh/video hóa đơn TransactionInvoice lên Cloudinary khi còn lưu tạm ở /uploads/
+ * Đồng bộ ảnh/video hóa đơn TransactionInvoice lên Cloudflare R2 khi còn lưu tạm ở /uploads/
  * POST /invoices/:id/sync-cloud
  */
 const syncCloudInvoice = async (req, res, next) => {
@@ -1349,7 +1359,7 @@ const syncCloudInvoice = async (req, res, next) => {
       throw new NotFoundError('Không tìm thấy ảnh hóa đơn hoặc bạn không có quyền truy cập.');
     }
 
-    // Nếu đã có link Cloudinary hoặc HTTP/HTTPS rồi thì trả về luôn
+    // Nếu đã có link Cloudflare R2 hoặc HTTP/HTTPS rồi thì trả về luôn
     if (invoice.imageUrl && (invoice.imageUrl.startsWith('http://') || invoice.imageUrl.startsWith('https://'))) {
       return res.json({
         success: true,
@@ -1365,7 +1375,7 @@ const syncCloudInvoice = async (req, res, next) => {
 
       if (fs.existsSync(diskPath)) {
         const isVideo = /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(diskPath);
-        const uploadRes = await uploadToCloudinary(diskPath, {
+        const uploadRes = await uploadToCloudStorage(diskPath, {
           filePath: diskPath,
           folder: 'meat_invoices/videos',
           resource_type: isVideo ? 'video' : 'image',
@@ -1373,7 +1383,7 @@ const syncCloudInvoice = async (req, res, next) => {
 
         if (uploadRes && uploadRes.secure_url) {
           const cloudUrl = uploadRes.secure_url;
-          // Cập nhật TransactionInvoice sang URL Cloudinary
+          // Cập nhật TransactionInvoice sang URL Cloudflare R2
           await prisma.transactionInvoice.update({
             where: { id: invoice.id },
             data: { imageUrl: cloudUrl },

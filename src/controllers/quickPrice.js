@@ -225,9 +225,9 @@ const formatNumberVND = (num) => {
 const recalculateReturnPaymentNote = (note, nameToPriceMap) => {
   if (!note || typeof note !== 'string') return null;
 
-  // Bóc tách tiền tố [Trả lại hàng], [Trả hàng nhanh], [Trả hàng], [Nhập hàng]
-  const prefixMatch = note.match(/^\[(Trả lại hàng|Trả hàng nhanh|Trả hàng|Nhập hàng)\]\s*/i);
-  const prefix = prefixMatch ? prefixMatch[0] : '[Trả lại hàng] ';
+  // Bóc tách tiền tố [Trả lại hàng], [Trả hàng nhanh], [Trả hàng], [Nhập hàng], [NHẬP], [TRẢ]
+  const prefixMatch = note.match(/^\[(Trả lại hàng|Trả hàng nhanh|Trả hàng|Nhập hàng|NHẬP|TRẢ)\]\s*/i);
+  const prefix = prefixMatch ? prefixMatch[0] : '[TRẢ] ';
   let content = note.slice(prefixMatch ? prefixMatch[0].length : 0).trim();
 
   if (!content) return null;
@@ -575,7 +575,7 @@ const applyQuickPriceUpdate = async (req, res, next) => {
         for (const pm of candidatePayments) {
           const noteText = pm.note || '';
           const isReturnOrImport =
-            noteText.includes('[Trả lại hàng]') ||
+            (noteText.includes('[Trả lại hàng]') || noteText.includes('[NHẬP]') || noteText.includes('[TRẢ]')) ||
             noteText.includes('[Trả hàng nhanh]') ||
             noteText.includes('[Trả hàng]') ||
             noteText.includes('[Nhập hàng]') ||
@@ -632,28 +632,45 @@ const applyQuickPriceUpdate = async (req, res, next) => {
               });
               const subTotal = allSubItems.reduce((sum, si) => sum + (parseFloat(si.amount) || 0), 0);
 
-              // Cập nhật lại chuỗi ghi chú của submission và payment
+              // Cập nhật lại chuỗi ghi chú của submission và payment theo format gọn [NHẬP]/[TRẢ] ... x đơn giá
+              const isImportNote = /\[NHẬP\]|nhập hàng|nhap hang|nhập thịt|nhap thit/i.test(linkedSubmission.note || '');
+              const noteTag = isImportNote ? '[NHẬP]' : '[TRẢ]';
               const itemsDesc = allSubItems
                 .map((it) => {
-                  const q = it.quantity != null && parseFloat(it.quantity) > 0 ? `${it.quantity}kg ` : '';
+                  const qtyNum = it.quantity != null ? parseFloat(it.quantity) : 0;
+                  const q = qtyNum > 0 ? `${it.quantity}kg ` : '';
                   const n = it.rawName || 'Thịt';
-                  const a = it.amount != null ? `(${formatNumberVND(it.amount)})` : '';
-                  return `${q}${n} ${a}`.trim();
+                  let unitPrice = it.price != null ? Math.round(parseFloat(it.price)) : 0;
+                  if (unitPrice <= 0 && qtyNum > 0 && it.amount != null) {
+                    unitPrice = Math.round(parseFloat(it.amount) / qtyNum);
+                  }
+                  let pricePart = '';
+                  if (unitPrice > 0) {
+                    const shortPrice = unitPrice >= 1000 && unitPrice % 1000 === 0
+                      ? String(unitPrice / 1000)
+                      : formatNumberVND(unitPrice);
+                    pricePart = ` x ${shortPrice}`;
+                  } else if (it.amount != null) {
+                    pricePart = ` (${formatNumberVND(it.amount)})`;
+                  }
+                  return `${q}${n}${pricePart}`.trim();
                 })
                 .filter(Boolean)
                 .join(', ');
 
               let cleanExtra = (linkedSubmission.note || '')
-                .replace(/\[Trả lại hàng\]|\[Trả hàng nhanh\]|\[Trả hàng\]|\[Nhập hàng\]/gi, '')
+                .replace(/\[Trả lại hàng\]|\[Trả hàng nhanh\]|\[Trả hàng\]|\[Nhập hàng\]|\[NHẬP\]|\[TRẢ\]|\[NHẬP\]|\[TRẢ\]/gi, '')
+                .replace(/(?:^|[-–—:\s]+)(?:NHẬP HÀNG|NHAP HANG)\s*$/gi, '')
                 .trim();
               if (cleanExtra.includes('(') && cleanExtra.includes(')')) {
                 const lp = cleanExtra.lastIndexOf(')');
                 cleanExtra = cleanExtra.substring(lp + 1).replace(/^[-–—:\s]+/, '').trim();
               }
+              cleanExtra = cleanExtra.replace(/^(?:NHẬP HÀNG|NHAP HANG)\s*[-–—:\s]*/gi, '').trim();
 
               const newNote = cleanExtra
-                ? `[Trả lại hàng] ${itemsDesc} - ${cleanExtra}`
-                : `[Trả lại hàng] ${itemsDesc}`;
+                ? `${noteTag} ${itemsDesc} - ${cleanExtra}`
+                : `${noteTag} ${itemsDesc}`;
 
               await tx.staffSubmission.update({
                 where: { id: linkedSubmission.id },

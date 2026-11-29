@@ -25,7 +25,7 @@ router.post('/delivery-request/:token', portalController.submitDeliveryRequest);
 router.get('/delivery-request/:token', portalController.getPortalDeliveryRequests);
 router.delete('/delivery-request/:token/:id', portalController.cancelDeliveryRequest);
 
-// Đồng bộ video/ảnh hóa đơn lên Cloudinary qua portal (không cần auth Bearer, xác thực qua portal token + session)
+// Đồng bộ video/ảnh hóa đơn lên Cloudflare R2 qua portal (không cần auth Bearer, xác thực qua portal token + session)
 router.post('/sync-invoice/:token/:invoiceId', portalController.syncInvoiceViaPortal);
 
 // Chủ buôn công bố số liệu trực tiếp ngay trên portal

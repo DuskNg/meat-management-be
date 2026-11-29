@@ -2,13 +2,13 @@
 const path = require('path');
 const fs = require('fs');
 const prisma = require('../utils/db');
-const { uploadToCloudinary } = require('../utils/cloudinary');
+const { uploadToCloudStorage } = require('../utils/cloudStorage');
 const { parseStaffSubmission } = require('../services/aiInvoiceParser');
 
 let isRecovering = false;
 
 /**
- * Tự động phục hồi các submission bị kẹt hoặc chưa hoàn tất tải lên Cloudinary
+ * Tự động phục hồi các submission bị kẹt hoặc chưa hoàn tất tải lên Cloudflare R2
  */
 const recoverStuckSubmissions = async () => {
   if (isRecovering) return;
@@ -60,9 +60,9 @@ const recoverStuckSubmissions = async () => {
         const diskPath = path.join(__dirname, '../../', relativePath);
 
         if (fs.existsSync(diskPath)) {
-          console.log(`[AUTO_RECOVERY] Đang tải lên Cloudinary cho file cục bộ: ${sub.fileUrl}`);
+          console.log(`[AUTO_RECOVERY] Đang tải lên Cloudflare R2 cho file cục bộ: ${sub.fileUrl}`);
           const isVideo = sub.fileType === 'VIDEO' || /\.(mp4|mov|webm|avi|mkv)$/i.test(diskPath);
-          const uploadRes = await uploadToCloudinary(diskPath, {
+          const uploadRes = await uploadToCloudStorage(diskPath, {
             filePath: diskPath,
             folder: `meat_manager/${sub.userId}/staff_submissions`,
             resource_type: isVideo ? 'video' : 'image',
@@ -77,17 +77,17 @@ const recoverStuckSubmissions = async () => {
             // Nếu đang PENDING hoặc ANALYZING, tiến hành quét AI
             if (sub.status === 'PENDING' || sub.status === 'ANALYZING') {
               parseStaffSubmission(sub.id).catch((pErr) => {
-                console.error(`[AUTO_RECOVERY] Lỗi quét AI sau khi upload Cloudinary ${sub.id}:`, pErr.message);
+                console.error(`[AUTO_RECOVERY] Lỗi quét AI sau khi upload Cloudflare R2 ${sub.id}:`, pErr.message);
               });
             }
           }
         }
       } catch (uploadErr) {
-        console.warn(`[AUTO_RECOVERY] Không thể tải file ${sub.id} lên Cloudinary:`, uploadErr.message);
+        console.warn(`[AUTO_RECOVERY] Không thể tải file ${sub.id} lên Cloudflare R2:`, uploadErr.message);
       }
     }
 
-    // 3. Tự động đồng bộ hóa đơn TransactionInvoice còn link /uploads/ lên Cloudinary vĩnh viễn
+    // 3. Tự động đồng bộ hóa đơn TransactionInvoice còn link /uploads/ lên Cloudflare R2 vĩnh viễn
     //    Đảm bảo video/ảnh không bị mất khi server restart trước khi user kịp mở xem
     const localInvoices = await prisma.transactionInvoice.findMany({
       where: {
@@ -102,9 +102,9 @@ const recoverStuckSubmissions = async () => {
         const diskPath = path.join(__dirname, '../../', relativePath);
 
         if (fs.existsSync(diskPath)) {
-          console.log(`[AUTO_RECOVERY] Đang đồng bộ hóa đơn lên Cloudinary: ${invoice.imageUrl}`);
+          console.log(`[AUTO_RECOVERY] Đang đồng bộ hóa đơn lên Cloudflare R2: ${invoice.imageUrl}`);
           const isVideo = /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(diskPath);
-          const uploadRes = await uploadToCloudinary(diskPath, {
+          const uploadRes = await uploadToCloudStorage(diskPath, {
             filePath: diskPath,
             folder: isVideo ? 'meat_invoices/videos' : 'meat_invoices',
             resource_type: isVideo ? 'video' : 'image',
@@ -113,7 +113,7 @@ const recoverStuckSubmissions = async () => {
           if (uploadRes && uploadRes.secure_url) {
             const cloudUrl = uploadRes.secure_url;
 
-            // Cập nhật TransactionInvoice sang URL Cloudinary vĩnh viễn
+            // Cập nhật TransactionInvoice sang URL Cloudflare R2 vĩnh viễn
             await prisma.transactionInvoice.update({
               where: { id: invoice.id },
               data: { imageUrl: cloudUrl },
@@ -125,13 +125,13 @@ const recoverStuckSubmissions = async () => {
               data: { fileUrl: cloudUrl },
             });
 
-            console.log(`[AUTO_RECOVERY] ✅ Đã đồng bộ hóa đơn ${invoice.id} lên Cloudinary: ${cloudUrl}`);
+            console.log(`[AUTO_RECOVERY] ✅ Đã đồng bộ hóa đơn ${invoice.id} lên Cloudflare R2: ${cloudUrl}`);
           }
         } else {
           // File tạm đã hết hạn hoặc được dọn dẹp khỏi ổ cứng, bỏ qua không ghi log spam
         }
       } catch (uploadErr) {
-        console.warn(`[AUTO_RECOVERY] Không thể đồng bộ hóa đơn ${invoice.id} lên Cloudinary:`, uploadErr.message);
+        console.warn(`[AUTO_RECOVERY] Không thể đồng bộ hóa đơn ${invoice.id} lên Cloudflare R2:`, uploadErr.message);
       }
     }
   } catch (error) {

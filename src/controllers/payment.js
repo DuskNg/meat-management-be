@@ -6,7 +6,7 @@ const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
 const { logActivity } = require('../utils/activityLogger');
 const { emitWorkspaceEvent } = require('../utils/socket');
-const { uploadToCloudinary, isCloudinaryConfigured } = require('../utils/cloudinary');
+const { uploadToCloudStorage, isCloudStorageConfigured } = require('../utils/cloudStorage');
 
 // Thư mục lưu trữ hóa đơn cục bộ
 const uploadsDir = path.join(__dirname, '../../uploads/invoices');
@@ -14,7 +14,7 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-// Helper lưu tệp ảnh / video đính kèm (hỗ trợ cả Base64 Data URI và Cloudinary)
+// Helper lưu tệp ảnh / video đính kèm (hỗ trợ cả Base64 Data URI và Cloudflare R2)
 const processMediaUpload = async (mediaInput, userId) => {
   if (!mediaInput || typeof mediaInput !== 'string') return null;
 
@@ -64,11 +64,11 @@ const processMediaUpload = async (mediaInput, userId) => {
 
   let finalUrl = `/uploads/invoices/${fileName}`;
 
-  // Đẩy lên Cloudinary nếu có cấu hình
-  if (isCloudinaryConfigured()) {
+  // Đẩy lên Cloudflare R2 nếu có cấu hình
+  if (isCloudStorageConfigured()) {
     try {
       const dataUri = `data:${mimeType};base64,${cleanBase64}`;
-      const uploadRes = await uploadToCloudinary(dataUri, {
+      const uploadRes = await uploadToCloudStorage(dataUri, {
         filePath,
         folder: isVideo ? 'meat_invoices/videos' : 'meat_invoices',
         resource_type: isVideo ? 'video' : 'image',
@@ -77,7 +77,7 @@ const processMediaUpload = async (mediaInput, userId) => {
         finalUrl = uploadRes.secure_url || uploadRes.url;
       }
     } catch (cloudErr) {
-      console.warn('[PAYMENT_UPLOAD] Lỗi tải lên Cloudinary, giữ link cục bộ:', cloudErr.message);
+      console.warn('[PAYMENT_UPLOAD] Lỗi tải lên Cloudflare R2, giữ link cục bộ:', cloudErr.message);
     }
   }
 

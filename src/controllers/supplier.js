@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
 const { logActivity } = require('../utils/activityLogger');
-const { isCloudinaryConfigured, uploadToCloudinary } = require('../utils/cloudinary');
+const { isCloudStorageConfigured, uploadToCloudStorage } = require('../utils/cloudStorage');
 const { emitWorkspaceEvent } = require('../utils/socket');
 const { getProductsWithSupplierPrices } = require('../utils/supplierPriceHelper');
 
@@ -969,10 +969,10 @@ const uploadSupplierMedia = async (req, res, next) => {
 
     let finalUrl = `/uploads/suppliers/${savedFileName}`;
 
-    if (isCloudinaryConfigured()) {
+    if (isCloudStorageConfigured()) {
       try {
         const dataUri = `data:${mimeType};base64,${cleanBase64}`;
-        const uploadRes = await uploadToCloudinary(dataUri, {
+        const uploadRes = await uploadToCloudStorage(dataUri, {
           folder: isVideo ? 'meat_suppliers/videos' : 'meat_suppliers/images',
           resource_type: isVideo ? 'video' : 'image',
         });
@@ -980,7 +980,7 @@ const uploadSupplierMedia = async (req, res, next) => {
           finalUrl = uploadRes.secure_url;
         }
       } catch (cloudErr) {
-        console.warn('[SUPPLIER_MEDIA] Lỗi upload Cloudinary, dùng file máy chủ cục bộ:', cloudErr.message);
+        console.warn('[SUPPLIER_MEDIA] Lỗi upload Cloudflare R2, dùng file máy chủ cục bộ:', cloudErr.message);
       }
     }
 

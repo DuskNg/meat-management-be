@@ -724,6 +724,7 @@ model TransactionInvoice {
   date          DateTime     // Ngày của hóa đơn (dùng để đối chiếu với ngày của đơn nợ)
   imageUrl      String       // Đường dẫn ảnh hóa đơn (/uploads/invoices/...)
   note          String?      // Ghi chú thêm cho ảnh hóa đơn
+  hasSignature  Boolean?     // Đánh dấu hóa đơn có chữ ký người nhận hay không (AI nhận diện)
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
 
@@ -784,6 +785,7 @@ model StaffSubmission {
   matchedCustomerId    String?         // ID khách hàng so khớp được trong danh bạ
   matchedCustomer      Customer?       @relation(fields: [matchedCustomerId], references: [id], onDelete: SetNull)
   rawAiResponse        String?         // JSON kết quả trả về từ Gemini AI
+  hasSignature         Boolean?        // Đánh dấu hóa đơn có chữ ký người nhận hay không (AI nhận diện)
   aiError              String?         // Lỗi nếu Gemini không phân tích được
 
   // Liên kết đơn nợ sau khi duyệt

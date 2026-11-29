@@ -10,7 +10,7 @@ const { emitWorkspaceEvent } = require('../utils/socket');
 const { logActivity } = require('../utils/activityLogger');
 const { syncGroupCustomPricesToNewCustomers } = require('../services/groupPriceSyncService');
 const { getEligibleDaysForEmployee, calculateCarryOver, ensureSalaryPortalCodes } = require('./employee');
-const { uploadToCloudinary, isCloudinaryConfigured } = require('../utils/cloudinary');
+const { uploadToCloudStorage, isCloudStorageConfigured } = require('../utils/cloudStorage');
 
 // Thư mục lưu trữ ảnh hóa đơn cục bộ
 const uploadsDir = path.join(__dirname, '../../uploads/invoices');
@@ -18,7 +18,7 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-// Helper lưu tệp ảnh hóa đơn (hỗ trợ cả Base64 Data URI và Cloudinary)
+// Helper lưu tệp ảnh hóa đơn (hỗ trợ cả Base64 Data URI và Cloudflare R2)
 const processPortalMediaUpload = async (mediaInput) => {
   if (!mediaInput || typeof mediaInput !== 'string') return null;
 
@@ -68,11 +68,11 @@ const processPortalMediaUpload = async (mediaInput) => {
 
   let finalUrl = `/uploads/invoices/${fileName}`;
 
-  // Đẩy lên Cloudinary nếu có cấu hình
-  if (isCloudinaryConfigured()) {
+  // Đẩy lên Cloudflare R2 nếu có cấu hình
+  if (isCloudStorageConfigured()) {
     try {
       const dataUri = `data:${mimeType};base64,${cleanBase64}`;
-      const uploadRes = await uploadToCloudinary(dataUri, {
+      const uploadRes = await uploadToCloudStorage(dataUri, {
         filePath,
         folder: isVideo ? 'meat_invoices/videos' : 'meat_invoices',
         resource_type: isVideo ? 'video' : 'image',
@@ -81,7 +81,7 @@ const processPortalMediaUpload = async (mediaInput) => {
         finalUrl = uploadRes.secure_url || uploadRes.url;
       }
     } catch (cloudErr) {
-      console.warn('[PORTAL_UPLOAD] Lỗi tải lên Cloudinary, giữ link cục bộ:', cloudErr.message);
+      console.warn('[PORTAL_UPLOAD] Lỗi tải lên Cloudflare R2, giữ link cục bộ:', cloudErr.message);
     }
   }
 
@@ -980,7 +980,7 @@ const getBranchesDebtByMonth = async (req, res, next) => {
 
         // Nhận diện đơn trả lại hàng (không phải tiền khách thanh toán nợ)
         const isReturn =
-          note.includes('[Trả lại hàng]') ||
+          (note.includes('[Trả lại hàng]') || note.includes('[NHẬP]') || note.includes('[TRẢ]')) ||
           note.includes('[Trả hàng nhanh]') ||
           note.includes('[Trả hàng]') ||
           /\b(trả hàng|trả lại|gửi về|trả về|hàng trả|thu hồi|quay đầu|hoàn hàng)\b/i.test(noteLower);
@@ -1536,7 +1536,7 @@ const publishAllPortalData = async (req, res, next) => {
 
 /**
  * [POST] /api/v1/portal/sync-invoice/:token/:invoiceId
- * Đồng bộ video hóa đơn TransactionInvoice lên Cloudinary qua portal công khai.
+ * Đồng bộ video hóa đơn TransactionInvoice lên Cloudflare R2 qua portal công khai.
  * Xác thực bằng portal token + session token (không cần Bearer token của chủ buôn).
  */
 const syncInvoiceViaPortal = async (req, res, next) => {
@@ -1544,7 +1544,7 @@ const syncInvoiceViaPortal = async (req, res, next) => {
     const { token, invoiceId } = req.params;
     const fs = require('fs');
     const path = require('path');
-    const { uploadToCloudinary } = require('../utils/cloudinary');
+    const { uploadToCloudStorage } = require('../utils/cloudStorage');
 
     // Xác thực portal link
     const portalLink = await prisma.portalLink.findUnique({
@@ -1576,7 +1576,7 @@ const syncInvoiceViaPortal = async (req, res, next) => {
       throw new NotFoundError('Không tìm thấy ảnh hóa đơn hoặc bạn không có quyền truy cập.');
     }
 
-    // Nếu đã có link Cloudinary (HTTP/HTTPS) rồi thì trả về luôn
+    // Nếu đã có link Cloudflare R2 (HTTP/HTTPS) rồi thì trả về luôn
     if (invoice.imageUrl && (invoice.imageUrl.startsWith('http://') || invoice.imageUrl.startsWith('https://'))) {
       return res.json({
         success: true,
@@ -1585,14 +1585,14 @@ const syncInvoiceViaPortal = async (req, res, next) => {
       });
     }
 
-    // Nếu vẫn còn link /uploads/ cục bộ — thử upload Cloudinary
+    // Nếu vẫn còn link /uploads/ cục bộ — thử upload Cloudflare R2
     if (invoice.imageUrl && invoice.imageUrl.startsWith('/uploads/')) {
       const relativePath = invoice.imageUrl.replace(/^\//, '');
       const diskPath = path.join(__dirname, '../../', relativePath);
 
       if (fs.existsSync(diskPath)) {
         const isVideo = /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(diskPath);
-        const uploadRes = await uploadToCloudinary(diskPath, {
+        const uploadRes = await uploadToCloudStorage(diskPath, {
           filePath: diskPath,
           folder: 'meat_invoices/videos',
           resource_type: isVideo ? 'video' : 'image',
@@ -1600,7 +1600,7 @@ const syncInvoiceViaPortal = async (req, res, next) => {
 
         if (uploadRes && uploadRes.secure_url) {
           const cloudUrl = uploadRes.secure_url;
-          // Cập nhật TransactionInvoice sang URL Cloudinary
+          // Cập nhật TransactionInvoice sang URL Cloudflare R2
           await prisma.transactionInvoice.update({
             where: { id: invoice.id },
             data: { imageUrl: cloudUrl },
@@ -1613,7 +1613,7 @@ const syncInvoiceViaPortal = async (req, res, next) => {
 
           return res.json({
             success: true,
-            message: 'Đồng bộ video lên Cloudinary thành công!',
+            message: 'Đồng bộ video lên Cloudflare R2 thành công!',
             data: { id: invoice.id, imageUrl: cloudUrl },
           });
         }
@@ -3151,7 +3151,7 @@ const computeUnpaidDaysForCustomer = (transactions, payments) => {
     if (pm.remaining <= 0) return;
     const trimNote = (pm.note || '').trim();
     const isReturn =
-      trimNote.includes('[Trả lại hàng]') ||
+      (trimNote.includes('[Trả lại hàng]') || trimNote.includes('[NHẬP]') || trimNote.includes('[TRẢ]')) ||
       trimNote.includes('[Trả hàng nhanh]') ||
       trimNote.includes('[Trả hàng]') ||
       trimNote.includes('Trả lại hàng') ||

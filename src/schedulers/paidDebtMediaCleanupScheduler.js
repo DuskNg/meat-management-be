@@ -1,6 +1,6 @@
 // meat-management-be/src/schedulers/paidDebtMediaCleanupScheduler.js
 const prisma = require('../utils/db');
-const { deleteFromCloudinary } = require('../utils/cloudinary');
+const { deleteFromCloudStorage } = require('../utils/cloudStorage');
 const { logActivity } = require('../utils/activityLogger');
 
 /**
@@ -74,7 +74,7 @@ const reconcileDebtTransactions = (transactions = [], payments = []) => {
     if (pm.remaining <= 0) return;
     const trimNote = (pm.note || '').trim();
     const isReturn =
-      trimNote.includes('[Trả lại hàng]') ||
+      (trimNote.includes('[Trả lại hàng]') || trimNote.includes('[NHẬP]') || trimNote.includes('[TRẢ]')) ||
       trimNote.includes('[Trả hàng nhanh]') ||
       trimNote.includes('[Trả hàng]') ||
       trimNote.includes('Trả lại hàng') ||
@@ -143,7 +143,7 @@ const reconcileDebtTransactions = (transactions = [], payments = []) => {
  * Dọn dẹp ảnh và video của các đơn công nợ đã được thu nợ sau N ngày (mặc định 15 ngày).
  * 
  * NGUYÊN TẮC AN TOÀN TUYỆT ĐỐI:
- * - CHỈ xóa ảnh/video trên Cloudflare R2 / Cloudinary và dọn dẹp liên kết media.
+ * - CHỈ xóa ảnh/video trên Cloudflare R2 và dọn dẹp liên kết media.
  * - BẢO TOÀN NGUYÊN VẸN 100% bản ghi đơn nợ (Transaction), chi tiết thịt (TransactionItem), 
  *   lịch sử thanh toán (Payment) và công nợ của khách hàng.
  * 
@@ -280,8 +280,8 @@ const cleanupPaidDebtMedia = async (options = {}) => {
           totalInvoicesDeleted++;
           if (!dryRun) {
             try {
-              // 1. Xóa file trên Cloudflare R2 / Cloudinary
-              await deleteFromCloudinary(inv.imageUrl);
+              // 1. Xóa file trên Cloudflare R2
+              await deleteFromCloudStorage(inv.imageUrl);
             } catch (delFileErr) {
               console.warn(`[MEDIA_CLEANUP] Lỗi xóa file đám mây cho hóa đơn ${inv.id}:`, delFileErr.message);
             }
@@ -302,8 +302,8 @@ const cleanupPaidDebtMedia = async (options = {}) => {
           totalSubmissionsCleaned++;
           if (!dryRun) {
             try {
-              // 1. Xóa file trên Cloudflare R2 / Cloudinary
-              await deleteFromCloudinary(sub.fileUrl);
+              // 1. Xóa file trên Cloudflare R2
+              await deleteFromCloudStorage(sub.fileUrl);
             } catch (delFileErr) {
               console.warn(`[MEDIA_CLEANUP] Lỗi xóa file video/ảnh của submission ${sub.id}:`, delFileErr.message);
             }
@@ -351,7 +351,7 @@ const cleanupPaidDebtMedia = async (options = {}) => {
             totalInvoicesDeleted++;
             if (!dryRun) {
               try {
-                await deleteFromCloudinary(uInv.imageUrl);
+                await deleteFromCloudStorage(uInv.imageUrl);
                 await prisma.transactionInvoice.delete({ where: { id: uInv.id } });
               } catch (uDelErr) {
                 console.warn(`[MEDIA_CLEANUP] Lỗi xóa ảnh hóa đơn chưa liên kết ${uInv.id}:`, uDelErr.message);
