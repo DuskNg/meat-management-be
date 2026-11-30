@@ -97,8 +97,9 @@ model Customer {
   // --- VẤN ĐỀ 2: Thêm isActive để phục vụ Soft Delete ---
   isActive    Boolean  @default(true) // Trạng thái hoạt động. Chức năng "xóa khách hàng" ở app sẽ set isActive = false (soft delete), KHÔNG gọi DELETE thật trên Customer để bảo toàn lịch sử nợ.
   isBadDebt   Boolean  @default(false) // Trạng thái nợ xấu (khoanh vùng lưu trữ)
-  manualDebt  Decimal  @default(0) @db.Decimal(12, 2) // Số tiền nợ ban đầu được nhập thủ công (dành cho khách nợ xấu không có lịch sử giao dịch)
-  type        String   @default("customer") // Phân loại: "customer" (Khách hàng) hoặc "store" (Bàn ăn cửa hàng)
+  manualDebt       Decimal  @default(0) @db.Decimal(12, 2) // Số tiền nợ ban đầu được nhập thủ công (dành cho khách nợ xấu không có lịch sử giao dịch)
+  type             String   @default("customer") // Phân loại: "customer" (Khách hàng) hoặc "store" (Bàn ăn cửa hàng)
+  roundQty1Decimal Boolean  @default(false) // Tùy chọn làm tròn số kg còn 1 chữ số thập phân khi xuất Portal (dành cho nhà hàng yêu cầu riêng)
   
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

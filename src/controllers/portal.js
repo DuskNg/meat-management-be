@@ -534,6 +534,7 @@ const getPublicPortalData = async (req, res, next) => {
             name: c.name,
             phone: c.phone,
             address: c.address,
+            roundQty1Decimal: Boolean(c.roundQty1Decimal),
             totalPurchase,
             totalPaid,
             debt
@@ -698,7 +699,8 @@ const getPublicPortalData = async (req, res, next) => {
           id: targetCustomer.id,
           name: targetCustomer.name,
           phone: targetCustomer.phone,
-          address: targetCustomer.address
+          address: targetCustomer.address,
+          roundQty1Decimal: Boolean(targetCustomer.roundQty1Decimal)
         },
         summary: {
           debt,
@@ -711,7 +713,8 @@ const getPublicPortalData = async (req, res, next) => {
         branches: portalLink.customers.map((item) => ({
           id: item.customer.id,
           name: item.customer.name,
-          phone: item.customer.phone
+          phone: item.customer.phone,
+          roundQty1Decimal: Boolean(item.customer.roundQty1Decimal)
         })),
         publishInfo: {
           isOwner,
@@ -1027,6 +1030,7 @@ const getBranchesDebtByMonth = async (req, res, next) => {
         name: c.name,
         phone: c.phone,
         address: c.address,
+        roundQty1Decimal: Boolean(c.roundQty1Decimal),
         monthPurchase,
         monthReturn,
         monthPaid,

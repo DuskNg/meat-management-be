@@ -370,7 +370,7 @@ const createCustomer = async (req, res, next) => {
 const updateCustomer = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, phone, address, note, isBadDebt } = req.body;
+    const { name, phone, address, note, isBadDebt, roundQty1Decimal } = req.body;
     const userId = req.effectiveUserId;
 
     // Kiểm tra khách hàng có tồn tại và thuộc về chủ buôn này hay không
@@ -451,6 +451,7 @@ const updateCustomer = async (req, res, next) => {
         address: address !== undefined ? (address ? address.trim() : null) : undefined,
         note: note !== undefined ? (note ? note.trim() : null) : undefined,
         isBadDebt: isBadDebt !== undefined ? (isBadDebt === true || isBadDebt === 'true') : undefined,
+        roundQty1Decimal: roundQty1Decimal !== undefined ? (roundQty1Decimal === true || roundQty1Decimal === 'true') : undefined,
       },
     });
 
@@ -470,6 +471,9 @@ const updateCustomer = async (req, res, next) => {
     }
     if ((customerExists.note || '') !== (updatedCustomer.note || '')) {
       changes.push(`Ghi chú: "${customerExists.note || 'Không'}" ➔ "${updatedCustomer.note || 'Không'}"`);
+    }
+    if (customerExists.roundQty1Decimal !== updatedCustomer.roundQty1Decimal) {
+      changes.push(`Làm tròn 1 số lẻ Portal: ${customerExists.roundQty1Decimal ? 'Bật' : 'Tắt'} ➔ ${updatedCustomer.roundQty1Decimal ? 'Bật' : 'Tắt'}`);
     }
 
     const logDetail = changes.length > 0
