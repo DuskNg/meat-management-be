@@ -4,7 +4,12 @@ const path = require('path');
 const crypto = require('crypto');
 const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
-const { uploadToCloudStorage } = require('../utils/cloudStorage');
+const {
+  uploadToCloudStorage,
+  isR2Configured,
+  ensureR2BucketCors,
+  createR2PresignedUploadUrl,
+} = require('../utils/cloudStorage');
 const { emitWorkspaceEvent } = require('../utils/socket');
 const {
   parseStaffSubmission,
@@ -158,6 +163,71 @@ const enqueueAiParse = (submissionId) => {
   processAiParseQueue();
 };
 
+/**
+ * Cấp phát hàng loạt Presigned URL của Cloudflare R2 cho nhân viên tải ảnh/video nhị phân trực tiếp
+ * Giúp triệt tiêu hoàn toàn Base64 qua máy chủ Render (tránh 502 Bad Gateway / tràn RAM OOM)
+ */
+const presignPublicUploads = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const { files } = req.body || {};
+
+    if (!token) throw new BadRequestError('Thiếu mã token truy cập.');
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new BadRequestError('Vui lòng gửi danh sách tệp cần cấp quyền tải lên.');
+    }
+    if (files.length > 100) {
+      throw new BadRequestError('Mỗi lượt cấp quyền tối đa 100 tệp.');
+    }
+
+    const link = await prisma.staffSubmissionLink.findUnique({
+      where: { token },
+      select: { id: true, userId: true, isActive: true },
+    });
+
+    if (!link || !link.isActive) {
+      throw new NotFoundError('Đường dẫn gửi hóa đơn không tồn tại hoặc đã bị khóa.');
+    }
+
+    // Nếu máy chủ chưa cấu hình R2, trả cờ directUploadEnabled = false để FE tự động fallback luồng cũ
+    if (!isR2Configured()) {
+      return res.json({
+        success: true,
+        directUploadEnabled: false,
+        data: [],
+      });
+    }
+
+    // Đảm bảo CORS bucket R2 đã mở cho trình duyệt PUT trực tiếp (chỉ chạy 1 lần duy nhất mỗi tiến trình)
+    await ensureR2BucketCors();
+
+    const folder = `meat_manager/${link.userId}/staff_submissions`;
+    const presignedItems = await Promise.all(
+      files.map(async (item, index) => {
+        const signed = await createR2PresignedUploadUrl({
+          folder,
+          fileType: item?.fileType,
+          contentType: item?.contentType,
+          fileName: item?.fileName,
+          expiresIn: 900,
+        });
+        return {
+          clientId: item?.clientId || String(index),
+          ...signed,
+        };
+      })
+    );
+
+    return res.json({
+      success: true,
+      directUploadEnabled: true,
+      data: presignedItems,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 const submitBatchFromStaff = async (req, res, next) => {
   try {
     const { token } = req.params;
@@ -190,13 +260,34 @@ const submitBatchFromStaff = async (req, res, next) => {
 
     // Xử lý tuần tự từng tệp trong batch để kiểm soát chặt chẽ bộ nhớ RAM (tránh giải mã hàng chục Buffer cùng lúc gây OOM)
     for (const fileItem of files) {
-      const fileData = fileItem.fileData || fileItem.uri || fileItem.url;
+      const fileData = fileItem.fileUrl || fileItem.fileData || fileItem.uri || fileItem.url;
       if (!fileData) continue;
 
       let isVideo =
         fileItem.fileType === 'VIDEO' ||
         (fileItem.type && (fileItem.type.startsWith('video') || fileItem.type.includes('quicktime'))) ||
         (fileItem.fileName && /\.(mp4|mov|qt|avi|webm|m4v|3gp|mkv)$/i.test(fileItem.fileName));
+
+      // Nhánh siêu tốc: Tệp đã được trình duyệt tải trực tiếp lên Cloudflare R2 qua Presigned URL
+      // Không cần giải mã Base64, không ghi ổ đĩa tạm, không upload lại -> 0% RAM & phản hồi tức thì
+      if (typeof fileData === 'string' && /^https?:\/\//i.test(fileData)) {
+        const fileType = isVideo ? 'VIDEO' : 'IMAGE';
+        const submission = await prisma.staffSubmission.create({
+          data: {
+            userId,
+            linkId: link.id,
+            senderName: senderName || fileItem.senderName || null,
+            note: note || fileItem.note || null,
+            fileUrl: fileData.trim(),
+            fileType,
+            date: submissionDate,
+            status: 'PENDING',
+          },
+        });
+        createdSubmissions.push(submission);
+        continue;
+      }
+
       let isPng = false;
       let cleanBase64 = null;
 
@@ -2122,6 +2213,7 @@ const deleteAiAlias = async (req, res, next) => {
 module.exports = {
   getPublicLinkInfo,
   verifyLinkPin,
+  presignPublicUploads,
   submitBatchFromStaff,
   getPublicSubmissionHistory,
   getStaffSubmissions,

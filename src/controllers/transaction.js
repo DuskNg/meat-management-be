@@ -59,16 +59,32 @@ const createTransaction = async (req, res, next) => {
       }
 
       let finalProductId = productId;
-      const isQuickDebtItem = Boolean(req.body.isQuickDebt || item.isQuickDebt);
+      const isQuickDebtItem = Boolean(
+        req.body.isQuickDebt ||
+        item.isQuickDebt ||
+        (req.body.note === 'Ghi nợ nhanh' && !productId && Number(item.quantity) === 1)
+      );
 
-      // Nếu là đơn nợ nhanh, luôn giữ nguyên sản phẩm ảo "Tiền hàng", không tạo loại thịt mới từ text mô tả
+      // Nếu là đơn nợ nhanh, luôn giữ nguyên sản phẩm ảo "Tiền hàng", tuyệt đối không tạo loại thịt mới từ text mô tả
       if (isQuickDebtItem) {
-        const tienHangProd = allUserProducts.find(
+        let tienHangProd = allUserProducts.find(
           (p) => p.name.toLowerCase().replace(/\s+/g, '') === 'tiềnhàng'
         );
-        if (tienHangProd) {
-          finalProductId = tienHangProd.id;
+        if (!tienHangProd) {
+          tienHangProd = await prisma.product.create({
+            data: {
+              userId,
+              createdBy: req.user.id,
+              name: 'Tiền hàng',
+              defaultPrice: 0,
+              costPrice: 0,
+              unit: 'kg',
+            },
+          });
+          allUserProducts.push(tienHangProd);
+          productMap.set(tienHangProd.id, tienHangProd);
         }
+        finalProductId = tienHangProd.id;
       } else if (productName && productName.trim()) {
         const trimmedName = productName.trim();
         const normScanned = trimmedName.toLowerCase().replace(/\s+/g, '');
@@ -475,16 +491,32 @@ const updateTransaction = async (req, res, next) => {
       }
 
       let finalProductId = productId;
-      const isQuickDebtItem = Boolean(req.body.isQuickDebt || item.isQuickDebt);
+      const isQuickDebtItem = Boolean(
+        req.body.isQuickDebt ||
+        item.isQuickDebt ||
+        (req.body.note === 'Ghi nợ nhanh' && !productId && Number(item.quantity) === 1)
+      );
 
-      // Nếu là đơn nợ nhanh, luôn giữ nguyên sản phẩm ảo "Tiền hàng", không tạo loại thịt mới từ text mô tả
+      // Nếu là đơn nợ nhanh, luôn giữ nguyên sản phẩm ảo "Tiền hàng", tuyệt đối không tạo loại thịt mới từ text mô tả
       if (isQuickDebtItem) {
-        const tienHangProd = allUserProducts.find(
+        let tienHangProd = allUserProducts.find(
           (p) => p.name.toLowerCase().replace(/\s+/g, '') === 'tiềnhàng'
         );
-        if (tienHangProd) {
-          finalProductId = tienHangProd.id;
+        if (!tienHangProd) {
+          tienHangProd = await prisma.product.create({
+            data: {
+              userId,
+              createdBy: req.user.id,
+              name: 'Tiền hàng',
+              defaultPrice: 0,
+              costPrice: 0,
+              unit: 'kg',
+            },
+          });
+          allUserProducts.push(tienHangProd);
+          productMap.set(tienHangProd.id, tienHangProd);
         }
+        finalProductId = tienHangProd.id;
       } else if (productName && productName.trim()) {
         const trimmedName = productName.trim();
         const normScanned = trimmedName.toLowerCase().replace(/\s+/g, '');

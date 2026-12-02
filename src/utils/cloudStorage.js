@@ -18,7 +18,7 @@ if (cloudinaryUrl) {
   });
 }
 
-const { isR2Configured, uploadToR2, deleteFromR2, compressMedia } = require('./r2');
+const { isR2Configured, uploadToR2, deleteFromR2, compressMedia, ensureR2BucketCors, createR2PresignedUploadUrl } = require('./r2');
 
 const hasLegacyCloudFallback = () => {
   if (process.env.CLOUDINARY_URL) return true;
@@ -181,4 +181,6 @@ module.exports = {
   uploadToR2,
   deleteFromR2,
   compressMedia,
+  ensureR2BucketCors,
+  createR2PresignedUploadUrl,
 };

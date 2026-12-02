@@ -1,10 +1,12 @@
 // meat-management-be/src/utils/r2.js
-const { S3Client, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, DeleteObjectCommand, PutBucketCorsCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 let s3ClientInstance = null;
+let r2CorsConfiguredOnce = false;
 
 /**
  * Kiểm tra xem các biến môi trường của Cloudflare R2 đã được cấu hình đầy đủ chưa
@@ -223,10 +225,122 @@ const deleteFromR2 = async (objectKey) => {
   }
 };
 
+/**
+ * Tự động đảm bảo cấu hình CORS trên Bucket Cloudflare R2 cho phép trình duyệt PUT trực tiếp bằng Presigned URL
+ * Chỉ thử chạy 1 lần mỗi tiến trình và không chặn luồng nếu token chỉ có quyền Object Read/Write
+ */
+const ensureR2BucketCors = async () => {
+  if (r2CorsConfiguredOnce || !isR2Configured()) return false;
+  r2CorsConfiguredOnce = true;
+  try {
+    const client = getR2Client();
+    const bucketName = process.env.R2_BUCKET_NAME || 'meat-management';
+    await client.send(
+      new PutBucketCorsCommand({
+        Bucket: bucketName,
+        CORSConfiguration: {
+          CORSRules: [
+            {
+              AllowedOrigins: ['*'],
+              AllowedMethods: ['GET', 'PUT', 'HEAD'],
+              AllowedHeaders: ['*'],
+              ExposeHeaders: ['ETag'],
+              MaxAgeSeconds: 86400,
+            },
+          ],
+        },
+      })
+    );
+    return true;
+  } catch (err) {
+    console.warn('[CLOUDFLARE_R2] Không thể tự động cấu hình CORS bucket (cần cấu hình tay trên Dashboard nếu chưa bật):', err.message);
+    return false;
+  }
+};
+
+/**
+ * Tạo Presigned URL để trình duyệt (Mobile/Web) tải tệp nhị phân trực tiếp lên Cloudflare R2
+ * Triệt tiêu hoàn toàn Base64 và giải phóng 100% RAM/băng thông cho máy chủ Render
+ * @param {Object} options
+ * @param {string} [options.folder] - Thư mục lưu trữ trên R2
+ * @param {string} [options.fileType] - 'IMAGE' hoặc 'VIDEO'
+ * @param {string} [options.contentType] - MIME type thực tế của tệp (image/jpeg, video/mp4, ...)
+ * @param {string} [options.fileName] - Tên tệp gốc để suy luận đuôi mở rộng
+ * @param {number} [options.expiresIn] - Thời gian sống của chữ ký (giây), mặc định 900s (15 phút)
+ */
+const createR2PresignedUploadUrl = async (options = {}) => {
+  if (!isR2Configured()) {
+    return null;
+  }
+
+  const client = getR2Client();
+  const bucketName = process.env.R2_BUCKET_NAME || 'meat-management';
+  const publicDomain = (process.env.R2_PUBLIC_DOMAIN || '').replace(/\/+$/, '');
+  const rawContentType = String(options.contentType || '').toLowerCase().trim();
+  const rawFileName = String(options.fileName || '').toLowerCase().trim();
+
+  const isVideo =
+    options.fileType === 'VIDEO' ||
+    rawContentType.startsWith('video/') ||
+    rawContentType.includes('quicktime') ||
+    /\.(mp4|mov|qt|avi|webm|m4v|3gp|mkv)$/i.test(rawFileName);
+
+  let ext = isVideo ? 'mp4' : 'jpg';
+  let mimeType = isVideo ? 'video/mp4' : 'image/jpeg';
+
+  if (isVideo) {
+    if (rawContentType.includes('webm') || rawFileName.endsWith('.webm')) {
+      ext = 'webm';
+      mimeType = 'video/webm';
+    } else if (rawContentType.includes('quicktime') || rawFileName.endsWith('.mov')) {
+      ext = 'mp4';
+      mimeType = rawContentType || 'video/quicktime';
+    } else if (rawContentType.startsWith('video/')) {
+      mimeType = rawContentType;
+    }
+  } else {
+    if (rawContentType.includes('png') || rawFileName.endsWith('.png')) {
+      ext = 'png';
+      mimeType = 'image/png';
+    } else if (rawContentType.includes('webp') || rawFileName.endsWith('.webp')) {
+      ext = 'webp';
+      mimeType = 'image/webp';
+    } else if (rawContentType.startsWith('image/')) {
+      mimeType = rawContentType;
+    }
+  }
+
+  const folder = (options.folder || 'meat_invoices').replace(/^\/+|\/+$/g, '');
+  const randomHex = crypto.randomBytes(6).toString('hex');
+  const prefix = isVideo ? 'vid' : 'img';
+  const objectKey = `${folder}/${prefix}_${Date.now()}_${randomHex}.${ext}`;
+  const expiresIn = Math.min(Math.max(Number(options.expiresIn) || 900, 60), 3600);
+
+  const command = new PutObjectCommand({
+    Bucket: bucketName,
+    Key: objectKey,
+    ContentType: mimeType,
+  });
+
+  const uploadUrl = await getSignedUrl(client, command, { expiresIn });
+  const publicUrl = `${publicDomain}/${objectKey}`;
+
+  return {
+    uploadUrl,
+    publicUrl,
+    key: objectKey,
+    contentType: mimeType,
+    fileType: isVideo ? 'VIDEO' : 'IMAGE',
+    expiresIn,
+  };
+};
+
 module.exports = {
   isR2Configured,
   uploadToR2,
   deleteFromR2,
   getR2Client,
   compressMedia,
+  ensureR2BucketCors,
+  createR2PresignedUploadUrl,
 };

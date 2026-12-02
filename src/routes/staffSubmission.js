@@ -11,7 +11,10 @@ router.get('/public/info/:token', staffSubmissionController.getPublicLinkInfo);
 // Xác thực mã PIN (nếu link có cài PIN)
 router.post('/public/verify-pin/:token', staffSubmissionController.verifyLinkPin);
 
-// Nhân viên gửi hàng loạt ảnh hóa đơn / video
+// Cấp phát Presigned URL tải thẳng ảnh/video nhị phân lên Cloudflare R2 (không qua Render)
+router.post('/public/presign/:token', staffSubmissionController.presignPublicUploads);
+
+// Nhân viên gửi hàng loạt ảnh hóa đơn / video (hỗ trợ cả URL R2 đã tải trực tiếp và fallback Base64)
 router.post('/public/submit/:token', staffSubmissionController.submitBatchFromStaff);
 
 // Lịch sử gửi trong ngày của link (để nhân viên kiểm tra không gửi trùng)
