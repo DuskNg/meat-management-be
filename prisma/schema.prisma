@@ -100,6 +100,7 @@ model Customer {
   manualDebt       Decimal  @default(0) @db.Decimal(12, 2) // Số tiền nợ ban đầu được nhập thủ công (dành cho khách nợ xấu không có lịch sử giao dịch)
   type             String   @default("customer") // Phân loại: "customer" (Khách hàng) hoặc "store" (Bàn ăn cửa hàng)
   roundQty1Decimal Boolean  @default(false) // Tùy chọn làm tròn số kg còn 1 chữ số thập phân khi xuất Portal (dành cho nhà hàng yêu cầu riêng)
+  addExtra5Percent Boolean  @default(false) // Tùy chọn cộng thêm 5% trên (Tổng tiền hàng - Trả hàng) khi hiển thị/xuất công nợ Portal & Xuất nợ
   
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

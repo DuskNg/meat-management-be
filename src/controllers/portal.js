@@ -535,6 +535,7 @@ const getPublicPortalData = async (req, res, next) => {
             phone: c.phone,
             address: c.address,
             roundQty1Decimal: Boolean(c.roundQty1Decimal),
+            addExtra5Percent: Boolean(c.addExtra5Percent),
             totalPurchase,
             totalPaid,
             debt
@@ -700,7 +701,8 @@ const getPublicPortalData = async (req, res, next) => {
           name: targetCustomer.name,
           phone: targetCustomer.phone,
           address: targetCustomer.address,
-          roundQty1Decimal: Boolean(targetCustomer.roundQty1Decimal)
+          roundQty1Decimal: Boolean(targetCustomer.roundQty1Decimal),
+          addExtra5Percent: Boolean(targetCustomer.addExtra5Percent)
         },
         summary: {
           debt,
@@ -714,7 +716,8 @@ const getPublicPortalData = async (req, res, next) => {
           id: item.customer.id,
           name: item.customer.name,
           phone: item.customer.phone,
-          roundQty1Decimal: Boolean(item.customer.roundQty1Decimal)
+          roundQty1Decimal: Boolean(item.customer.roundQty1Decimal),
+          addExtra5Percent: Boolean(item.customer.addExtra5Percent)
         })),
         publishInfo: {
           isOwner,
@@ -1031,6 +1034,7 @@ const getBranchesDebtByMonth = async (req, res, next) => {
         phone: c.phone,
         address: c.address,
         roundQty1Decimal: Boolean(c.roundQty1Decimal),
+        addExtra5Percent: Boolean(c.addExtra5Percent),
         monthPurchase,
         monthReturn,
         monthPaid,

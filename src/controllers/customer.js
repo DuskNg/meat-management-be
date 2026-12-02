@@ -370,7 +370,7 @@ const createCustomer = async (req, res, next) => {
 const updateCustomer = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, phone, address, note, isBadDebt, roundQty1Decimal } = req.body;
+    const { name, phone, address, note, isBadDebt, roundQty1Decimal, addExtra5Percent } = req.body;
     const userId = req.effectiveUserId;
 
     // Kiểm tra khách hàng có tồn tại và thuộc về chủ buôn này hay không
@@ -452,6 +452,7 @@ const updateCustomer = async (req, res, next) => {
         note: note !== undefined ? (note ? note.trim() : null) : undefined,
         isBadDebt: isBadDebt !== undefined ? (isBadDebt === true || isBadDebt === 'true') : undefined,
         roundQty1Decimal: roundQty1Decimal !== undefined ? (roundQty1Decimal === true || roundQty1Decimal === 'true') : undefined,
+        addExtra5Percent: addExtra5Percent !== undefined ? (addExtra5Percent === true || addExtra5Percent === 'true') : undefined,
       },
     });
 
@@ -474,6 +475,9 @@ const updateCustomer = async (req, res, next) => {
     }
     if (customerExists.roundQty1Decimal !== updatedCustomer.roundQty1Decimal) {
       changes.push(`Làm tròn 1 số lẻ Portal: ${customerExists.roundQty1Decimal ? 'Bật' : 'Tắt'} ➔ ${updatedCustomer.roundQty1Decimal ? 'Bật' : 'Tắt'}`);
+    }
+    if (customerExists.addExtra5Percent !== updatedCustomer.addExtra5Percent) {
+      changes.push(`Tính thêm 5% công nợ: ${customerExists.addExtra5Percent ? 'Bật' : 'Tắt'} ➔ ${updatedCustomer.addExtra5Percent ? 'Bật' : 'Tắt'}`);
     }
 
     const logDetail = changes.length > 0
