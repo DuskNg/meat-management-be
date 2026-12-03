@@ -1314,6 +1314,7 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
     const hasCachedRawAi = !forceAi && Boolean(submission.rawAiResponse && submission.rawAiResponse.trim().length > 0);
     let isVideo = submission.fileType === 'VIDEO';
     let geminiResult = null;
+    let retryMediaContext = null;
 
     if (hasCachedRawAi) {
       console.log(`[AI_PARSER] ♻️ Tái sử dụng rawAiResponse đã lưu cho submission ${submissionId} (0đ chi phí AI).`);
@@ -1535,6 +1536,9 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
       }
     }
 
+    // Lưu ngữ cảnh media/prompt để dự phòng gọi nhanh lại nếu kết quả lần 1 bị rỗng hoàn toàn
+    retryMediaContext = { systemInstruction, userPrompt, mediaPart };
+
     // Gửi sang Gemini Vision theo chuẩn System Instruction & User Prompt tách biệt
       geminiResult = await callGeminiWithRetry({
       apiKey: process.env.GEMINI_API_KEY,
@@ -1593,12 +1597,12 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
     }
     }
 
-    // Phân tích JSON an toàn, tự động khôi phục nếu Gemini trả về chuỗi JSON bị cắt ngang do vượt giới hạn token
-    const parsedJson = (() => {
-      const rawText = (geminiResult.text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
-      if (!rawText) return {};
+    // Helper phân tích JSON an toàn, tự động khôi phục nếu Gemini trả về chuỗi JSON bị cắt ngang
+    const parseGeminiJsonSafely = (rawInput) => {
+      const rawText = (rawInput || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
+      if (!rawText) return { parsed: {}, wasTruncated: true };
       try {
-        return JSON.parse(rawText);
+        return { parsed: JSON.parse(rawText), wasTruncated: false };
       } catch (jsonErr) {
         console.warn('[AI_PARSER] JSON trả về bị cắt ngang, đang tự động khôi phục:', jsonErr.message);
         const recovered = { items: [] };
@@ -1625,9 +1629,54 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
             } catch {}
           }
         }
-        return recovered;
+        return { parsed: recovered, wasTruncated: true };
       }
-    })();
+    };
+
+    let { parsed: parsedJson, wasTruncated } = parseGeminiJsonSafely(geminiResult.text);
+
+    // Nếu kết quả trả về rỗng hoàn toàn (không có tên khách lẫn không có món nào) trên ảnh/video hợp lệ -> thử gọi nhanh lại 1 lần tắt thinkingBudget
+    const isEmptyParse =
+      (!parsedJson.customer_name) &&
+      (!Array.isArray(parsedJson.items) || parsedJson.items.length === 0) &&
+      (!Array.isArray(parsedJson.sub_amounts) || parsedJson.sub_amounts.length === 0) &&
+      (isVideo || parsedJson.is_valid_invoice !== false);
+
+    if (isEmptyParse && retryMediaContext) {
+      try {
+        console.warn(`[AI_PARSER] Kết quả lần 1 rỗng hoàn toàn cho ${submissionId}, đang quét lại nhanh với thinkingBudget=0...`);
+        const retryResult = await callGeminiWithRetry({
+          apiKey: process.env.GEMINI_API_KEY,
+          timeoutMs: isVideo ? 60000 : 35000,
+          maxRetries: 1,
+          systemInstruction: retryMediaContext.systemInstruction,
+          contents: [
+            {
+              parts: [
+                { text: retryMediaContext.userPrompt },
+                retryMediaContext.mediaPart,
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 4096,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        });
+        if (retryResult?.text) {
+          const retryParsed = parseGeminiJsonSafely(retryResult.text);
+          if (retryParsed.parsed.customer_name || (Array.isArray(retryParsed.parsed.items) && retryParsed.parsed.items.length > 0)) {
+            parsedJson = retryParsed.parsed;
+            wasTruncated = retryParsed.wasTruncated;
+            geminiResult = retryResult;
+          }
+        }
+      } catch (retryErr) {
+        console.warn(`[AI_PARSER] Quét lại nhanh thất bại cho ${submissionId}:`, retryErr.message);
+      }
+    }
+
     // Kiểm tra xem ảnh có bố cục của một hóa đơn bán hàng hợp lệ không
     const isValidInvoice = isVideo || parsedJson.is_valid_invoice !== false;
     const rawItems = (isValidInvoice && Array.isArray(parsedJson.items)) ? parsedJson.items : [];
@@ -1646,6 +1695,10 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
     let aiErrorMsg = (!isVideo && !isValidInvoice)
       ? (parsedJson.note || 'Ảnh không có bố cục của một hóa đơn bán hàng (giấy nháp/mặt sau), AI đã bỏ qua không quét.')
       : null;
+    // Nếu sau khi thử lại vẫn bị cắt cụt rỗng hoàn toàn -> đánh dấu aiError rõ ràng để nút "Quét lại đơn lỗi" có thể nhận diện
+    if (!aiErrorMsg && wasTruncated && !detectedCustomerName && rawItems.length === 0) {
+      aiErrorMsg = 'AI trả về JSON bị cắt cụt/rỗng. Bấm quét lại AI để thử lại.';
+    }
 
     // Nhận diện đơn NHẬP HÀNG (chủ buôn nhập thịt / mua thịt từ nhà cung cấp)
     const importRegex = /(?:nhập hàng|nhap hang|nhập thịt|nhap thit|mua hàng|mua hang|mua thịt|mua thit|nhập vào|nhap vao|mua vào|mua vao|nhập về|nhap ve|mua về|mua ve|lấy vào|lay vao|nhập kho|nhap kho|nhập lò|nhap lo|mua lò|mua lo|lấy thịt về|lay thit ve|lấy hàng về|lay hang ve|nhập lô|nhap lo|\bnhập\b|\bnhap\b|\bmua thịt\b|\bmua hàng\b|\bmua vào\b|\bmua về\b|\bmua\b)/i;

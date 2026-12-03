@@ -122,7 +122,7 @@ const callGeminiWithRetry = async ({
   contents,
   systemInstruction = null,
   generationConfig = {},
-  models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'],
+  models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'],
   apiKey = process.env.GEMINI_API_KEY,
   maxRetries = 3,
   timeoutMs = 60000,
@@ -141,12 +141,18 @@ const callGeminiWithRetry = async ({
         try {
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${activeKey}`;
 
+          const effectiveGenConfig = {
+            responseMimeType: 'application/json',
+            ...generationConfig,
+          };
+          // Giới hạn thinkingBudget cho dòng gemini-2.5-* để tránh AI đốt sạch 8192 token vào suy nghĩ ngầm rồi cắt cụt JSON đầu ra
+          if (/^gemini-2\.5/i.test(model) && !effectiveGenConfig.thinkingConfig) {
+            effectiveGenConfig.thinkingConfig = { thinkingBudget: 1024 };
+          }
+
           const payload = {
             contents,
-            generationConfig: {
-              responseMimeType: 'application/json',
-              ...generationConfig,
-            },
+            generationConfig: effectiveGenConfig,
           };
 
           if (systemInstruction) {
@@ -173,12 +179,27 @@ const callGeminiWithRetry = async ({
 
           if (response.ok) {
             const result = await response.json();
-            const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
+            const candidate = result.candidates?.[0];
+            const parts = candidate?.content?.parts || [];
+            // Ưu tiên lấy phần nội dung trả lời thật (bỏ qua các phần thought: true nếu có)
+            const answerPart = parts.find((p) => p && typeof p.text === 'string' && !p.thought) || parts[0];
+            const text = answerPart?.text;
+            const finishReason = candidate?.finishReason || 'STOP';
             if (!text) {
-              throw new Error('Gemini không phản hồi nội dung.');
+              throw new Error(`Gemini không phản hồi nội dung (finishReason=${finishReason}).`);
+            }
+            // Nếu phản hồi bị cắt cụt MAX_TOKENS mà chuỗi JSON không hợp lệ -> ném lỗi để retry (hoặc chuyển model) thay vì trả JSON rỗng
+            if (finishReason === 'MAX_TOKENS' && effectiveGenConfig.responseMimeType === 'application/json') {
+              const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
+              try {
+                JSON.parse(trimmed);
+              } catch {
+                throw new Error(`Gemini bị cắt cụt JSON do MAX_TOKENS trên model ${model}.`);
+              }
             }
             return {
               text,
+              finishReason,
               usageMetadata: result.usageMetadata || {},
               model,
             };
