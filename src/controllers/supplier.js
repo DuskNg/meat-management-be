@@ -5,6 +5,12 @@ const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
 const { logActivity } = require('../utils/activityLogger');
 const { isCloudStorageConfigured, uploadToCloudStorage } = require('../utils/cloudStorage');
+const {
+  CONFIRMED_VALID_TAG,
+  computeWorkspaceSupplierProfiles,
+  checkSupplierTransactionAnomaly,
+  getRecentSupplierAnomalies,
+} = require('../services/supplierBehaviorService');
 const { emitWorkspaceEvent } = require('../utils/socket');
 const { getProductsWithSupplierPrices } = require('../utils/supplierPriceHelper');
 
@@ -1509,6 +1515,92 @@ const getDailySupplierImports = async (req, res, next) => {
   }
 };
 
+/**
+ * Lấy hồ sơ hành vi tự học của toàn bộ nhà cung cấp trong workspace
+ */
+const getSupplierBehaviorProfiles = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const { profiles } = await computeWorkspaceSupplierProfiles(userId);
+    return res.status(200).json({
+      success: true,
+      data: profiles,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Kiểm tra bất thường trước khi lưu đơn nhập hàng NCC (5 lớp bảo vệ + gợi ý đổi NCC)
+ */
+const checkSupplierTransactionAnomalyHandler = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const result = await checkSupplierTransactionAnomaly(userId, req.body || {});
+    return res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Lấy danh sách đơn nhập hàng NCC bất thường trong N ngày gần nhất (phục vụ Trung tâm Thông báo)
+ */
+const getSupplierAnomaliesHandler = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 30);
+    const data = await getRecentSupplierAnomalies(userId, days);
+    return res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Xác nhận một đơn nhập hàng NCC đã kiểm tra là hợp lệ (ẩn khỏi danh sách cảnh báo bất thường)
+ */
+const confirmSupplierTransactionValid = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const existing = await prisma.supplierTransaction.findFirst({
+      where: { id, supplier: { userId } },
+      include: { supplier: { select: { id: true, name: true } } },
+    });
+
+    if (!existing) {
+      throw new NotFoundError('Không tìm thấy đơn nhập hàng nhà cung cấp.');
+    }
+
+    const currentNote = (existing.note || '').trim();
+    const updatedNote = currentNote.includes(CONFIRMED_VALID_TAG)
+      ? currentNote
+      : (currentNote ? `${currentNote} ${CONFIRMED_VALID_TAG}` : CONFIRMED_VALID_TAG);
+
+    const updated = await prisma.supplierTransaction.update({
+      where: { id },
+      data: { note: updatedNote },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Đã xác nhận hợp lệ đơn nhập hàng của ${existing.supplier?.name || 'NCC'}.`,
+      data: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getSuppliers,
   createSupplier,
@@ -1526,5 +1618,9 @@ module.exports = {
   updateSupplierPrices,
   getProfitReport,
   getDailySupplierImports,
+  getSupplierBehaviorProfiles,
+  checkSupplierTransactionAnomalyHandler,
+  getSupplierAnomaliesHandler,
+  confirmSupplierTransactionValid,
 };
 

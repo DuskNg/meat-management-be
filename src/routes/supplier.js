@@ -17,6 +17,12 @@ router.use(requirePermission('canManageDebt'));
 // Lấy danh sách nhập hàng nhà cung cấp trong ngày (phục vụ xuất ảnh báo cáo ngày)
 router.get('/daily-imports', supplierController.getDailySupplierImports);
 
+// Hệ thống tự học hành vi & cảnh báo bất thường nhà cung cấp (5 lớp bảo vệ)
+router.get('/behavior-profiles', supplierController.getSupplierBehaviorProfiles);
+router.get('/anomalies', supplierController.getSupplierAnomaliesHandler);
+router.post('/transactions/check-anomaly', supplierController.checkSupplierTransactionAnomalyHandler);
+router.patch('/transactions/:id/confirm-valid', supplierController.confirmSupplierTransactionValid);
+
 // Lấy danh sách toàn bộ nhà cung cấp kèm công nợ
 router.get('/', supplierController.getSuppliers);
 

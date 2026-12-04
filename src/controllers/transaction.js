@@ -1533,6 +1533,161 @@ const saveConfirmedDuplicates = async (req, res, next) => {
   }
 };
 
+// Mẫu nhận diện tên các cơ sở thuộc nhóm yêu cầu ký nhận (nhóm Trường Hoàng)
+const SIGNATURE_REQUIRED_PATTERNS = [
+  /236\s*xa\s*dan/i,
+  /ham\s*nghi/i,
+  /truong\s*hoang/i,
+  /chua\s*lang/i,
+  /lk01\s*phung\s*khoang/i,
+  /huynh\s*thuc\s*khang/i,
+  /bep\s*tong/i,
+];
+
+const stripDiacriticsLower = (str) =>
+  String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/gi, 'd')
+    .toLowerCase()
+    .trim();
+
+/**
+ * Lấy danh sách các đơn công nợ CHƯA CÓ KÝ NHẬN của các nhà hàng thuộc nhóm yêu cầu ký nhận (ví dụ: Nhóm Trường Hoàng)
+ */
+const getUnsignedDebts = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+
+    // 1. Tập hợp toàn bộ khách hàng thuộc nhóm yêu cầu ký nhận (từ PortalLink "Nhóm Trường Hoàng" + các mẫu tên cơ sở)
+    const [portalLinks, activeCustomers] = await Promise.all([
+      prisma.portalLink.findMany({
+        where: { userId, isActive: true },
+        include: {
+          customers: {
+            select: { customerId: true },
+          },
+        },
+      }),
+      prisma.customer.findMany({
+        where: { userId, isActive: true },
+        select: { id: true, name: true, requireSignature: true },
+      }),
+    ]);
+
+    const signatureRequiredCustIds = new Set();
+    for (const link of portalLinks) {
+      const cleanLinkName = stripDiacriticsLower(link.name);
+      if (cleanLinkName.includes('truong hoang') || cleanLinkName.includes('ky nhan')) {
+        for (const rel of link.customers || []) {
+          if (rel.customerId) signatureRequiredCustIds.add(rel.customerId);
+        }
+      }
+    }
+    for (const cust of activeCustomers) {
+      if (cust.requireSignature) {
+        signatureRequiredCustIds.add(cust.id);
+        continue;
+      }
+      const cleanName = stripDiacriticsLower(cust.name);
+      if (SIGNATURE_REQUIRED_PATTERNS.some((pattern) => pattern.test(cleanName))) {
+        signatureRequiredCustIds.add(cust.id);
+      }
+    }
+
+    if (signatureRequiredCustIds.size === 0) {
+      return res.status(200).json({
+        success: true,
+        data: { totalCount: 0, totalAmount: 0, items: [] },
+      });
+    }
+
+    // 2. Truy vấn các đơn công nợ chưa có ký nhận ([Chưa ký nhận] hoặc hasSignature = false mà chưa có [Đã ký nhận])
+    const rawUnsigned = await prisma.transaction.findMany({
+      where: {
+        customerId: { in: Array.from(signatureRequiredCustIds) },
+        OR: [
+          { note: { contains: '[Chưa ký nhận]', mode: 'insensitive' } },
+          { hasSignature: false },
+        ],
+      },
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+      take: 100,
+      include: {
+        customer: { select: { id: true, name: true, phone: true } },
+      },
+    });
+
+    const items = rawUnsigned
+      .filter((tx) => !/\[Đã ký nhận\]/i.test(tx.note || ''))
+      .map((tx) => ({
+        id: tx.id,
+        customerId: tx.customerId,
+        customerName: tx.customer?.name || 'Nhà hàng',
+        customerPhone: tx.customer?.phone || null,
+        date: tx.date,
+        totalAmount: Math.round(Number(tx.totalAmount || 0)),
+        note: tx.note || '',
+      }));
+
+    const totalAmount = items.reduce((sum, it) => sum + it.totalAmount, 0);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        totalCount: items.length,
+        totalAmount,
+        items,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Đánh dấu nhanh một đơn công nợ là ĐÃ KÝ NHẬN từ Trung tâm Thông báo
+ */
+const markTransactionSigned = async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const existing = await prisma.transaction.findFirst({
+      where: { id, customer: { userId } },
+      include: { customer: { select: { id: true, name: true } } },
+    });
+
+    if (!existing) {
+      throw new NotFoundError('Không tìm thấy đơn công nợ.');
+    }
+
+    const cleanNote = (existing.note || '').replace(/\[(?:Đã|Chưa) ký nhận\]/gi, '').trim();
+    const updatedNote = cleanNote ? `[Đã ký nhận] ${cleanNote}` : '[Đã ký nhận]';
+
+    const updated = await prisma.transaction.update({
+      where: { id },
+      data: {
+        note: updatedNote,
+        hasSignature: true,
+      },
+    });
+
+    notifyCustomerUpdate(userId, 'TRANSACTION_SIGNED', {
+      transactionId: id,
+      customerId: existing.customerId,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Đã đánh dấu ký nhận cho đơn của ${existing.customer?.name || 'khách hàng'}.`,
+      data: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   createTransaction,
   getTransactions,
@@ -1547,4 +1702,6 @@ module.exports = {
   cleanupPaidDebtMediaAction,
   getConfirmedDuplicates,
   saveConfirmedDuplicates,
+  getUnsignedDebts,
+  markTransactionSigned,
 };
