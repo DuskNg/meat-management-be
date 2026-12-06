@@ -4,6 +4,14 @@ const path = require('path');
 const prisma = require('../utils/db');
 const { callGeminiWithRetry, uploadBufferToGeminiFileApi } = require('../utils/geminiHelper');
 const { emitWorkspaceEvent } = require('../utils/socket');
+const {
+  getCustomerBehaviorProfiles,
+  resolveAmbiguousProductByBehavior,
+  inferSignatureProductByBehavior,
+  disambiguateCustomerByBehavior,
+  detectBehaviorAnomalies,
+  buildCustomerBehaviorPromptHint,
+} = require('./customerBehaviorService');
 let sharp = null;
 try { sharp = require('sharp'); } catch {}
 
@@ -1091,6 +1099,47 @@ const matchProductByName = (cleanItemName, products, customerPriceMap = new Map(
   }) || null;
 };
 
+// Helper phát hiện và gộp lỗi lặp dòng ảo (Hallucination Repetition Loop) của Gemini AI
+// Ví dụ: AI lặp 6-20 dòng y hệt nhau kiểu [{name:"Diềm bò", quantity:null}, {name:"Diềm bò", quantity:3.5} x6]
+const collapseAiHallucinationLoop = (items = []) => {
+  if (!Array.isArray(items) || items.length < 4) return items;
+
+  const getKey = (it) => {
+    const n = removeDiacritics(String(it?.name || '').toLowerCase().trim());
+    const q = it?.quantity != null && !isNaN(parseFloat(it.quantity)) ? parseFloat(it.quantity) : 'null';
+    const a = it?.amount != null && !isNaN(parseFloat(it.amount)) ? parseFloat(it.amount) : 'null';
+    return { n, q, a, sig: `${n}::${q}::${a}` };
+  };
+
+  const result = [];
+  let i = 0;
+  while (i < items.length) {
+    const cur = getKey(items[i]);
+    let j = i + 1;
+    while (j < items.length && getKey(items[j]).sig === cur.sig) {
+      j++;
+    }
+    const runLen = j - i;
+    // Nếu cùng 1 món & cùng số cân/tiền lặp liên tiếp >= 4 lần -> chắc chắn là lỗi lặp ảo của LLM, thu gọn còn 1 dòng
+    if (runLen >= 4 && cur.n) {
+      // Nếu dòng ngay trước vòng lặp là dòng rỗng (cùng tên món nhưng quantity=null & amount=null) -> bỏ dòng rỗng ma đó
+      if (result.length > 0) {
+        const prev = getKey(result[result.length - 1]);
+        if (prev.n === cur.n && prev.q === 'null' && prev.a === 'null' && cur.q !== 'null') {
+          result.pop();
+        }
+      }
+      result.push(items[i]);
+    } else {
+      for (let k = i; k < j; k++) {
+        result.push(items[k]);
+      }
+    }
+    i = j;
+  }
+  return result;
+};
+
 // Helper tải file từ URL thành base64 để gửi tới Gemini inlineData (đọc trực tiếp đĩa cứng nếu là file cục bộ)
 const fetchFileAsBase64 = async (url) => {
   if (!url) return null;
@@ -1276,6 +1325,17 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
       }).catch(() => []),
     ]);
 
+    // Tải hồ sơ hành vi tự học của khách hàng (bổ trợ 100%, bọc try/catch để không bao giờ ảnh hưởng luồng chính)
+    let customerBehaviorData = { profilesMap: new Map(), activeList: [] };
+    let behaviorPromptHint = '';
+    try {
+      customerBehaviorData = await getCustomerBehaviorProfiles(userId);
+      behaviorPromptHint = buildCustomerBehaviorPromptHint(customerBehaviorData.activeList, 35);
+    } catch (behaviorErr) {
+      console.warn('[AI_PARSER] Bỏ qua hồ sơ hành vi khách hàng do lỗi tải:', behaviorErr?.message);
+    }
+    const behaviorAppliedHints = [];
+
     const customerNamesList = customers.map((c) => c.name).join(', ');
     const productNamesList = products.map((p) => p.name).join(', ');
     const supplierNamesList = suppliers.map((s) => s.name).join(', ');
@@ -1350,7 +1410,7 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 - Nhà cung cấp: [${supplierNamesList || 'Chưa có'}]
 - Món thịt thường bán: [${productNamesList || 'Chưa có'}]
 - Từ điển chữ viết tay & tên viết tắt khách hàng chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedAliasesPromptList || 'Chưa có'}]
-- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]
+- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]${behaviorPromptHint ? `\n- Thói quen mua hàng gần đây của khách quen (chỉ tham khảo hỗ trợ giải mã chữ viết tắt/mờ): [${behaviorPromptHint}]` : ''}
 
 I. XÁC ĐỊNH TÊN KHÁCH HÀNG (customer_name) TỪ GIỌNG NÓI:
 1. Quy tắc nhận diện theo tên gọi:
@@ -1432,7 +1492,7 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 - Nhà cung cấp: [${supplierNamesList || 'Chưa có'}]
 - Món thịt thường bán: [${productNamesList || 'Chưa có'}]
 - Từ điển chữ viết tay & tên viết tắt khách hàng chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedAliasesPromptList || 'Chưa có'}]
-- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]
+- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]${behaviorPromptHint ? `\n- Thói quen mua hàng gần đây của khách quen (chỉ tham khảo hỗ trợ giải mã chữ viết tắt/mờ): [${behaviorPromptHint}]` : ''}
 
 0. KIỂM TRA BỐ CỤC HÓA ĐƠN BÁN HÀNG:
 - Chỉ bóc tách khi ảnh có bố cục hóa đơn bán hàng tiêu chuẩn: Có tiêu đề in "HÓA ĐƠN BÁN HÀNG", bảng biểu kẻ ô chia cột (STT, Tên hàng, Số lượng, Đơn giá, Thành tiền) hoặc dòng in "Tên khách hàng:".
@@ -1679,7 +1739,9 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 
     // Kiểm tra xem ảnh có bố cục của một hóa đơn bán hàng hợp lệ không
     const isValidInvoice = isVideo || parsedJson.is_valid_invoice !== false;
-    const rawItems = (isValidInvoice && Array.isArray(parsedJson.items)) ? parsedJson.items : [];
+    const rawItems = (isValidInvoice && Array.isArray(parsedJson.items))
+      ? collapseAiHallucinationLoop(parsedJson.items)
+      : [];
     const isQuickDebtParsed = Boolean(
       parsedJson.is_quick_debt === true ||
       (Array.isArray(parsedJson.sub_amounts) && parsedJson.sub_amounts.length > 0) ||
@@ -3049,6 +3111,26 @@ if (!matchedCustomerId) {
               }
     }
 
+    // Bổ trợ hành vi khách hàng (Mục 3): Chỉ chạy khi logic chuẩn ở trên chưa khớp được khách hàng (matchedCustomerId === null)
+    if (!matchedCustomerId && customerNameToMatch && rawItems.length > 0 && customerBehaviorData.profilesMap.size > 0) {
+      try {
+        const behaviorCustomerMatch = disambiguateCustomerByBehavior(
+          customerNameToMatch,
+          rawItems,
+          customers,
+          customerBehaviorData.profilesMap,
+          isCustomerNameContradictory
+        );
+        if (behaviorCustomerMatch?.customer) {
+          matchedCustomerId = behaviorCustomerMatch.customer.id;
+          behaviorAppliedHints.push(behaviorCustomerMatch.reason);
+          console.log(`[AI_PARSER][BEHAVIOR] ${behaviorCustomerMatch.reason}`);
+        }
+      } catch (behaviorCustErr) {
+        console.warn('[AI_PARSER][BEHAVIOR] Lỗi phân biệt khách bằng hành vi:', behaviorCustErr?.message);
+      }
+    }
+
     // Lấy bảng giá riêng của khách hàng nếu đã khớp khách
     const customerPriceMap = new Map();
     if (matchedCustomerId) {
@@ -3421,6 +3503,7 @@ if (!matchedCustomerId) {
     const baseItemTime = Date.now();
     // Lấy thông tin khách hàng đã so khớp nếu có
     const matchedCustomer = matchedCustomerId ? customers.find((c) => c.id === matchedCustomerId) : null;
+    const matchedCustomerProfile = matchedCustomer ? customerBehaviorData.profilesMap.get(matchedCustomer.id) || null : null;
     let frequentProductIds = new Set();
     if (matchedCustomer) {
       try {
@@ -3438,6 +3521,12 @@ if (!matchedCustomerId) {
           take: 10,
         });
         frequentProductIds = new Set(topHabitItems.map((h) => h.productId));
+        // Bổ sung thêm các món quen thuộc từ hồ sơ hành vi 60 ngày (chỉ cộng thêm, không ghi đè)
+        if (matchedCustomerProfile?.topProducts?.length) {
+          matchedCustomerProfile.topProducts.slice(0, 8).forEach((tp) => {
+            if (tp.productId) frequentProductIds.add(tp.productId);
+          });
+        }
       } catch (_) {}
     }
     const itemsToCreate = rawItems.map((item, index) => {
@@ -3570,8 +3659,25 @@ if (!matchedCustomerId) {
       const cleanItemName = removeDiacritics(normalizedName.toLowerCase());
 
       // So khớp với danh mục sản phẩm của chủ buôn (ưu tiên số 1 từ điển AI tự học, sau đó đến matchProductByName)
-      const matchedProd = (!forceLacVaiForTruongHoang && learnedProductMatch && learnedProductMatch.product) ||
+      let matchedProd = (!forceLacVaiForTruongHoang && learnedProductMatch && learnedProductMatch.product) ||
         matchProductByName(cleanItemName, products, customerPriceMap, productAiAliases, frequentProductIds);
+
+      // Bổ trợ hành vi khách hàng (Mục 1 & Mục 2): Chỉ chạy khi logic chuẩn chưa khớp được sản phẩm (matchedProd === null)
+      if (!matchedProd && !forceLacVaiForTruongHoang && matchedCustomerProfile) {
+        try {
+          const behaviorProdMatch =
+            inferSignatureProductByBehavior(rawOriginal, qty, matchedCustomerProfile, products) ||
+            resolveAmbiguousProductByBehavior(cleanedRaw || rawOriginal, matchedCustomerProfile, products);
+          if (behaviorProdMatch?.product) {
+            matchedProd = behaviorProdMatch.product;
+            normalizedName = behaviorProdMatch.product.name;
+            behaviorAppliedHints.push(behaviorProdMatch.reason);
+          }
+        } catch (behaviorProdErr) {
+          console.warn('[AI_PARSER][BEHAVIOR] Lỗi giải mã món bằng hành vi:', behaviorProdErr?.message);
+        }
+      }
+
       const customPriceVal = matchedProd ? customerPriceMap.get(matchedProd.id) : null;
 
       // QUY TẮC BẢO VỆ ĐẶC BIỆT CHO XG BÒ (XƯƠNG BÒ):
@@ -3692,6 +3798,23 @@ if (!matchedCustomerId) {
       data: itemsToCreate,
     });
 
+    // Bổ trợ hành vi khách hàng (Mục 4 & Mục 5): Phát hiện lệch số cân/tổng tiền & gắn nhãn khách nhập nhanh (chỉ đọc, không sửa số liệu)
+    try {
+      const anomalyReport = detectBehaviorAnomalies(matchedCustomerProfile, itemsToCreate);
+      if (parsedJson && typeof parsedJson === 'object') {
+        parsedJson._behaviorInsights = {
+          customerId: matchedCustomerId || null,
+          preferredMode: anomalyReport.preferredMode,
+          isQuickModeCustomer: anomalyReport.isQuickModeCustomer,
+          hasWarnings: anomalyReport.hasWarnings,
+          appliedHints: behaviorAppliedHints,
+          warnings: anomalyReport.warnings,
+        };
+      }
+    } catch (behaviorInsightErr) {
+      console.warn('[AI_PARSER][BEHAVIOR] Lỗi tạo cảnh báo hành vi:', behaviorInsightErr?.message);
+    }
+
     // 9. Cập nhật trạng thái hoàn thành phân tích
     const updated = await prisma.staffSubmission.update({
       where: { id: submissionId },
@@ -3764,5 +3887,6 @@ module.exports = {
   matchProductFromAiAliases,
   learnProductAiAlias,
   learnProductAiAliasesBatch,
+  collapseAiHallucinationLoop,
 };
 

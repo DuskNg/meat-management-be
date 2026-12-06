@@ -257,6 +257,8 @@ const submitBatchFromStaff = async (req, res, next) => {
     const submissionDate = new Date(`${dateYMD}T${hh}:${mm}:${ss}+07:00`);
 
     const createdSubmissions = [];
+    const newlyCreatedSubmissions = [];
+    const seenUrlsInBatch = new Set();
 
     // Xử lý tuần tự từng tệp trong batch để kiểm soát chặt chẽ bộ nhớ RAM (tránh giải mã hàng chục Buffer cùng lúc gây OOM)
     for (const fileItem of files) {
@@ -271,6 +273,22 @@ const submitBatchFromStaff = async (req, res, next) => {
       // Nhánh siêu tốc: Tệp đã được trình duyệt tải trực tiếp lên Cloudflare R2 qua Presigned URL
       // Không cần giải mã Base64, không ghi ổ đĩa tạm, không upload lại -> 0% RAM & phản hồi tức thì
       if (typeof fileData === 'string' && /^https?:\/\//i.test(fileData)) {
+        const normalizedUrl = fileData.trim();
+        if (seenUrlsInBatch.has(normalizedUrl)) continue;
+        seenUrlsInBatch.add(normalizedUrl);
+
+        // Chống tạo bản ghi trùng lặp tuyệt đối (Idempotency) khi trình duyệt retry sau timeout/rớt mạng
+        const existingSubmission = await prisma.staffSubmission.findFirst({
+          where: {
+            linkId: link.id,
+            fileUrl: normalizedUrl,
+          },
+        });
+        if (existingSubmission) {
+          createdSubmissions.push(existingSubmission);
+          continue;
+        }
+
         const fileType = isVideo ? 'VIDEO' : 'IMAGE';
         const submission = await prisma.staffSubmission.create({
           data: {
@@ -278,13 +296,14 @@ const submitBatchFromStaff = async (req, res, next) => {
             linkId: link.id,
             senderName: senderName || fileItem.senderName || null,
             note: note || fileItem.note || null,
-            fileUrl: fileData.trim(),
+            fileUrl: normalizedUrl,
             fileType,
             date: submissionDate,
             status: 'PENDING',
           },
         });
         createdSubmissions.push(submission);
+        newlyCreatedSubmissions.push(submission);
         continue;
       }
 
@@ -395,14 +414,17 @@ const submitBatchFromStaff = async (req, res, next) => {
       });
 
       createdSubmissions.push(submission);
+      newlyCreatedSubmissions.push(submission);
     }
 
-    // Phát socket thông báo cho chủ buôn có hóa đơn mới gửi về ngay lập tức
-    emitWorkspaceEvent(userId, 'NEW_STAFF_SUBMISSIONS', {
-      count: createdSubmissions.length,
-      senderName,
-      date: submissionDate,
-    });
+    // Phát socket thông báo cho chủ buôn chỉ khi có hóa đơn thực sự mới (tránh bắn lặp khi retry)
+    if (newlyCreatedSubmissions.length > 0) {
+      emitWorkspaceEvent(userId, 'NEW_STAFF_SUBMISSIONS', {
+        count: newlyCreatedSubmissions.length,
+        senderName,
+        date: submissionDate,
+      });
+    }
 
     // Trả về kết quả thành công khi ảnh/video đã nằm an toàn trên Cloudflare R2
     res.json({
@@ -411,12 +433,14 @@ const submitBatchFromStaff = async (req, res, next) => {
       data: createdSubmissions,
     });
 
-    // Đưa vào hàng đợi phân tích AI có kiểm soát (tối đa 2 luồng đồng thời, chống tràn RAM tuyệt đối)
-    res.on('finish', () => {
-      for (const sub of createdSubmissions) {
-        enqueueAiParse(sub.id);
-      }
-    });
+    // Đưa vào hàng đợi phân tích AI chỉ cho các bản ghi mới tạo (tránh gọi AI lặp tốn phí khi retry)
+    if (newlyCreatedSubmissions.length > 0) {
+      res.on('finish', () => {
+        for (const sub of newlyCreatedSubmissions) {
+          enqueueAiParse(sub.id);
+        }
+      });
+    }
   } catch (error) {
     next(error);
   }
@@ -491,7 +515,9 @@ const getStaffSubmissions = async (req, res, next) => {
 
     const where = { userId };
 
-    if (status && status !== 'ALL') {
+    if (status === 'UNPROCESSED') {
+      where.status = { notIn: ['APPROVED', 'REJECTED'] };
+    } else if (status && status !== 'ALL') {
       where.status = status;
     } else {
       where.status = { not: 'REJECTED' };
@@ -1665,7 +1691,12 @@ const rejectStaffSubmission = async (req, res, next) => {
     });
 
     if (!submission) {
-      throw new NotFoundError('Không tìm thấy bản ghi hóa đơn.');
+      // Nếu hóa đơn đã bị xóa trước đó (từ tab khác hoặc dọn trùng) -> trả về thành công để FE gỡ thẻ mượt mà, không kẹt lỗi
+      return res.json({
+        success: true,
+        alreadyDeleted: true,
+        message: 'Hóa đơn này đã được bỏ qua trước đó.',
+      });
     }
 
     // Xóa vĩnh viễn hóa đơn và các món thịt liên quan (Cascade)
@@ -2052,7 +2083,7 @@ const batchReparseErrorSubmissions = async (req, res, next) => {
 const syncCloudSubmission = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const userId = req.workspaceUserId || req.user.id;
+    const userId = req.workspaceOwnerId || req.workspaceUserId || req.user.id;
 
     const submission = await prisma.staffSubmission.findFirst({
       where: { id, userId },
