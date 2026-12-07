@@ -20,6 +20,8 @@ const prisma = require('./utils/db');
 
 // Khởi tạo Express
 const app = express();
+// Bật trust proxy (Render / Cloudflare đứng trước Express) để express-rate-limit đọc đúng IP thật từ X-Forwarded-For
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 // Cấu hình Logger (Winston)

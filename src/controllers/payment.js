@@ -421,10 +421,12 @@ const getPayments = async (req, res, next) => {
         },
       });
 
+      // Tạo Set một lần duy nhất bên ngoài vòng lặp để tránh cấp phát lặp lại gây phình RAM
+      const paymentIdSet = new Set(paymentIds);
       transInvs.forEach((inv) => {
         const match = inv.note?.match(/\[paymentId:([a-f0-9\-]+)\]/i);
         const pid = match ? match[1] : null;
-        if (pid && new Set(paymentIds).has(pid)) {
+        if (pid && paymentIdSet.has(pid)) {
           if (!invoicesByPaymentId[pid]) {
             invoicesByPaymentId[pid] = [];
           }
