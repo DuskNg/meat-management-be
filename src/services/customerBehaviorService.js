@@ -245,7 +245,6 @@ const getCustomerBehaviorProfiles = async (userId, options = {}) => {
     prisma.transaction.findMany({
       where: {
         userId,
-        type: 'DEBT',
         date: { gte: cutoffDate },
         customer: { isActive: true, isBadDebt: false },
       },

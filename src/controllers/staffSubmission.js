@@ -541,7 +541,7 @@ const getStaffSubmissions = async (req, res, next) => {
       where,
       include: {
         link: { select: { id: true, name: true } },
-        matchedCustomer: { select: { id: true, name: true, phone: true } },
+        matchedCustomer: { select: { id: true, name: true, phone: true, requireSignature: true } },
         items: {
           orderBy: { createdAt: 'asc' },
         },
@@ -1427,6 +1427,13 @@ const approveStaffSubmission = async (req, res, next) => {
               OR: searchInvConditions,
             },
           });
+          // Đồng bộ cờ hasSignature theo xác nhận thủ công của chủ buôn trong ghi chú ([Đã ký nhận] / [Chưa ký nhận])
+          const effectiveHasSignature = /\[Đã ký nhận\]/i.test(finalNote || '')
+            ? true
+            : /\[Chưa ký nhận\]/i.test(finalNote || '')
+              ? false
+              : (submission.hasSignature ?? null);
+
           if (existingInv) {
             await tx.transactionInvoice.update({
               where: { id: existingInv.id },
@@ -1436,6 +1443,7 @@ const approveStaffSubmission = async (req, res, next) => {
                 imageUrl: submission.fileUrl,
                 date: finalDate,
                 note: submission.senderName ? `Nhân viên gửi: ${submission.senderName}` : 'Hóa đơn nhân viên',
+                hasSignature: effectiveHasSignature,
               },
             });
           } else {
@@ -1447,7 +1455,7 @@ const approveStaffSubmission = async (req, res, next) => {
                 date: finalDate,
                 imageUrl: submission.fileUrl,
                 note: submission.senderName ? `Nhân viên gửi: ${submission.senderName}` : 'Hóa đơn nhân viên',
-                hasSignature: submission.hasSignature ?? null,
+                hasSignature: effectiveHasSignature,
               },
             });
           }
@@ -1455,6 +1463,11 @@ const approveStaffSubmission = async (req, res, next) => {
       }
 
       // 3. Cập nhật StaffSubmission với đầy đủ thông tin số cân, ghi chú, khách hàng, ngày tháng
+      const finalSubHasSignature = /\[Đã ký nhận\]/i.test(finalNote || '')
+        ? true
+        : /\[Chưa ký nhận\]/i.test(finalNote || '')
+          ? false
+          : (submission.hasSignature ?? null);
       const updatedSub = await tx.staffSubmission.update({
         where: { id },
         data: {
@@ -1463,6 +1476,7 @@ const approveStaffSubmission = async (req, res, next) => {
           date: finalDate,
           note: isReturnOrder ? (finalNote || 'Trả hàng') : finalNote,
           transactionId: newTxId,
+          hasSignature: finalSubHasSignature,
           approvedAt: new Date(),
         },
       });

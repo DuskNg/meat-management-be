@@ -444,4 +444,55 @@ describe('Luồng Nghiệp Vụ: Thao Tác Chỉnh Sửa & Thu Công Nợ Trực
     const deletedSupPayment = await prisma.supplierPayment.findUnique({ where: { id: supPaymentId } });
     expect(deletedSupPayment).toBeNull();
   });
+
+  test('12. Phiên 30 ngày dùng chung theo Chủ buôn: actionToken từ Portal A mở được luôn Portal B cùng chủ buôn mà không phải nhập lại PIN', async () => {
+    const portalLinkB = await prisma.portalLink.create({
+      data: {
+        userId: testUser.id,
+        name: '[TEST]_Portal_Khach_B',
+        type: 'customer',
+        token: `portal_b_token_${Date.now()}`,
+        isActive: true,
+        customers: {
+          create: [{ customerId: testCust.id }],
+        },
+      },
+    });
+
+    try {
+      // Dùng chính actionToken vừa xác thực ở Portal A để gọi bootstrap của Portal B (cùng chủ buôn)
+      const resB = await request(app)
+        .get(`/api/v1/portal/debt-action/bootstrap/${portalLinkB.token}`)
+        .set('x-portal-action-token', actionToken);
+
+      expect(resB.status).toBe(200);
+      expect(resB.body.success).toBe(true);
+      expect(resB.body.data.customers.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await prisma.portalLink.delete({ where: { id: portalLinkB.id } }).catch(() => {});
+    }
+  });
+
+  test('13. Bảo mật đổi mã PIN: Khi chủ buôn đổi mã PIN, actionToken 30 ngày cũ lập tức bị vô hiệu hóa (403)', async () => {
+    const origUser = await prisma.user.findUnique({ where: { id: testUser.id }, select: { pin: true } });
+    try {
+      // Đổi mã PIN chủ buôn sang mã mới
+      await prisma.user.update({
+        where: { id: testUser.id },
+        data: { pin: '9999' },
+      });
+
+      const resOldToken = await request(app)
+        .get(`/api/v1/portal/debt-action/bootstrap/${portalLink.token}`)
+        .set('x-portal-action-token', actionToken);
+
+      expect(resOldToken.status).toBe(403);
+    } finally {
+      // Khôi phục lại PIN cũ cho test teardown sạch sẽ
+      await prisma.user.update({
+        where: { id: testUser.id },
+        data: { pin: origUser?.pin || null },
+      });
+    }
+  });
 });

@@ -10,7 +10,6 @@ const {
   inferSignatureProductByBehavior,
   disambiguateCustomerByBehavior,
   detectBehaviorAnomalies,
-  buildCustomerBehaviorPromptHint,
 } = require('./customerBehaviorService');
 let sharp = null;
 try { sharp = require('sharp'); } catch {}
@@ -1325,12 +1324,10 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
       }).catch(() => []),
     ]);
 
-    // Tải hồ sơ hành vi tự học của khách hàng (bổ trợ 100%, bọc try/catch để không bao giờ ảnh hưởng luồng chính)
+    // Tải hồ sơ hành vi tự học của khách hàng phục vụ HẬU XỬ LÝ thuần bằng code (0 tốn token prompt, 0 nhiễu AI, bọc try/catch độc lập)
     let customerBehaviorData = { profilesMap: new Map(), activeList: [] };
-    let behaviorPromptHint = '';
     try {
       customerBehaviorData = await getCustomerBehaviorProfiles(userId);
-      behaviorPromptHint = buildCustomerBehaviorPromptHint(customerBehaviorData.activeList, 35);
     } catch (behaviorErr) {
       console.warn('[AI_PARSER] Bỏ qua hồ sơ hành vi khách hàng do lỗi tải:', behaviorErr?.message);
     }
@@ -1410,7 +1407,7 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 - Nhà cung cấp: [${supplierNamesList || 'Chưa có'}]
 - Món thịt thường bán: [${productNamesList || 'Chưa có'}]
 - Từ điển chữ viết tay & tên viết tắt khách hàng chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedAliasesPromptList || 'Chưa có'}]
-- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]${behaviorPromptHint ? `\n- Thói quen mua hàng gần đây của khách quen (chỉ tham khảo hỗ trợ giải mã chữ viết tắt/mờ): [${behaviorPromptHint}]` : ''}
+- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]
 
 I. XÁC ĐỊNH TÊN KHÁCH HÀNG (customer_name) TỪ GIỌNG NÓI:
 1. Quy tắc nhận diện theo tên gọi:
@@ -1492,7 +1489,7 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 - Nhà cung cấp: [${supplierNamesList || 'Chưa có'}]
 - Món thịt thường bán: [${productNamesList || 'Chưa có'}]
 - Từ điển chữ viết tay & tên viết tắt khách hàng chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedAliasesPromptList || 'Chưa có'}]
-- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]${behaviorPromptHint ? `\n- Thói quen mua hàng gần đây của khách quen (chỉ tham khảo hỗ trợ giải mã chữ viết tắt/mờ): [${behaviorPromptHint}]` : ''}
+- Từ điển chữ viết tay & tên gọi món thịt chủ buôn đã dạy AI (ƯU TIÊN SỐ 1): [${learnedProductAliasesPromptList || 'Chưa có'}]
 
 0. KIỂM TRA BỐ CỤC HÓA ĐƠN BÁN HÀNG:
 - Chỉ bóc tách khi ảnh có bố cục hóa đơn bán hàng tiêu chuẩn: Có tiêu đề in "HÓA ĐƠN BÁN HÀNG", bảng biểu kẻ ô chia cột (STT, Tên hàng, Số lượng, Đơn giá, Thành tiền) hoặc dòng in "Tên khách hàng:".
@@ -1614,7 +1611,10 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
       ],
       generationConfig: {
         temperature: 0.1,
-        maxOutputTokens: 8192,
+        // Nới maxOutputTokens lên 16384 để có đủ không gian cho cả thinkingTokens + JSON đầu ra, không bao giờ bị cắt cụt
+        maxOutputTokens: 16384,
+        // Cấp ngân sách suy luận riêng: Video cần 4096 để nghe giọng nói + đọc mặt cân + tính trừ bì; Ảnh cần 2048 để đọc chữ viết tay
+        thinkingConfig: { thinkingBudget: isVideo ? 4096 : 2048 },
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -1704,7 +1704,8 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 
     if (isEmptyParse && retryMediaContext) {
       try {
-        console.warn(`[AI_PARSER] Kết quả lần 1 rỗng hoàn toàn cho ${submissionId}, đang quét lại nhanh với thinkingBudget=0...`);
+        const retryThinkingBudget = isVideo ? 1024 : 512;
+        console.warn(`[AI_PARSER] Kết quả lần 1 rỗng hoàn toàn cho ${submissionId}, đang quét lại nhanh với thinkingBudget=${retryThinkingBudget}...`);
         const retryResult = await callGeminiWithRetry({
           apiKey: process.env.GEMINI_API_KEY,
           timeoutMs: isVideo ? 60000 : 35000,
@@ -1720,8 +1721,8 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
           ],
           generationConfig: {
             temperature: 0.1,
-            maxOutputTokens: 4096,
-            thinkingConfig: { thinkingBudget: 0 },
+            maxOutputTokens: 8192,
+            thinkingConfig: { thinkingBudget: retryThinkingBudget },
           },
         });
         if (retryResult?.text) {
@@ -1730,6 +1731,11 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
             parsedJson = retryParsed.parsed;
             wasTruncated = retryParsed.wasTruncated;
             geminiResult = retryResult;
+            // Cập nhật lại rawAiResponse bằng kết quả quét lại thành công
+            await prisma.staffSubmission.update({
+              where: { id: submissionId },
+              data: { rawAiResponse: retryResult.text },
+            }).catch(() => {});
           }
         }
       } catch (retryErr) {
@@ -3832,7 +3838,7 @@ if (!matchedCustomerId) {
         items: {
           orderBy: { createdAt: 'asc' },
         },
-        matchedCustomer: { select: { id: true, name: true, phone: true } },
+        matchedCustomer: { select: { id: true, name: true, phone: true, requireSignature: true } },
       },
     });
 

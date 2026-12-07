@@ -11,6 +11,7 @@ const { logActivity } = require('../utils/activityLogger');
 const { syncGroupCustomPricesToNewCustomers } = require('../services/groupPriceSyncService');
 const { getEligibleDaysForEmployee, calculateCarryOver, ensureSalaryPortalCodes } = require('./employee');
 const { uploadToCloudStorage, isCloudStorageConfigured } = require('../utils/cloudStorage');
+const { auditCustomerMonthlyPrices } = require('../services/monthlyPriceAuditService');
 
 // Thư mục lưu trữ ảnh hóa đơn cục bộ
 const uploadsDir = path.join(__dirname, '../../uploads/invoices');
@@ -2977,17 +2978,28 @@ const getStaffPortalSalaryData = async (req, res, next) => {
 // CÁC API THAO TÁC CÔNG NỢ TRỰC TIẾP TỪ ZALO PORTAL (CẦN MÃ PIN BẢO MẬT)
 // ─────────────────────────────────────────────────────────────
 
-// Helper ký action token cho thao tác công nợ trên portal khi đã xác thực PIN chủ buôn
-const signDebtActionToken = (portalLinkId, userId) => {
+// Helper tạo chữ ký rút gọn từ mã PIN hiện tại của chủ buôn (đổi PIN -> toàn bộ phiên cũ tự động vô hiệu hóa ngay)
+const getPinSignature = (pinHash) => {
+  if (!pinHash) return '';
+  return crypto.createHash('sha256').update(String(pinHash)).digest('hex').slice(0, 12);
+};
+
+// Helper ký action token dùng chung cho tất cả Portal của cùng 1 Chủ buôn (hạn 30 ngày)
+const signDebtActionToken = (portalLinkId, userId, pinHash = '') => {
   return jwt.sign(
-    { portalLinkId, userId, type: 'PORTAL_DEBT_ACTION' },
+    {
+      portalLinkId,
+      userId,
+      pinSig: getPinSignature(pinHash),
+      type: 'PORTAL_DEBT_ACTION',
+    },
     PORTAL_SESSION_SECRET,
-    { expiresIn: '12h' }
+    { expiresIn: '30d' }
   );
 };
 
-// Helper xác thực session thao tác công nợ của chủ buôn
-const verifyDebtActionSession = (req, portalLink) => {
+// Helper xác thực session thao tác công nợ của chủ buôn (dùng chung cho mọi Portal thuộc đúng userId chủ buôn & khớp chữ ký PIN hiện tại)
+const verifyDebtActionSession = async (req, portalLink) => {
   const headers = req.headers || {};
   const query = req.query || {};
 
@@ -3000,15 +3012,34 @@ const verifyDebtActionSession = (req, portalLink) => {
     throw new UnauthorizedError('Yêu cầu mã xác thực thao tác công nợ. Vui lòng nhập mã PIN.');
   }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(actionToken, PORTAL_SESSION_SECRET);
-    if (decoded.type !== 'PORTAL_DEBT_ACTION' || decoded.portalLinkId !== portalLink.id) {
-      throw new ForbiddenError('Phiên thao tác công nợ không hợp lệ hoặc đã hết hạn.');
-    }
-    return decoded;
+    decoded = jwt.verify(actionToken, PORTAL_SESSION_SECRET);
   } catch (err) {
     throw new ForbiddenError('Phiên thao tác công nợ không hợp lệ hoặc đã hết hạn. Vui lòng nhập lại mã PIN.');
   }
+
+  // Bắt buộc đúng loại token và đúng Chủ buôn (userId) sở hữu Portal này
+  if (decoded.type !== 'PORTAL_DEBT_ACTION' || !decoded.userId || decoded.userId !== portalLink.userId) {
+    throw new ForbiddenError('Phiên thao tác công nợ không hợp lệ hoặc không thuộc quyền quản lý của bạn.');
+  }
+
+  // Nếu token có chữ ký PIN -> kiểm tra khớp mã PIN hiện tại của chủ buôn (đổi PIN sẽ tự khóa mọi phiên cũ)
+  if (decoded.pinSig) {
+    let currentPinHash = portalLink.user?.pin;
+    if (currentPinHash === undefined) {
+      const owner = await prisma.user.findUnique({
+        where: { id: portalLink.userId },
+        select: { pin: true },
+      });
+      currentPinHash = owner?.pin || '';
+    }
+    if (getPinSignature(currentPinHash) !== decoded.pinSig) {
+      throw new ForbiddenError('Mã PIN bảo mật đã được thay đổi. Vui lòng nhập mã PIN mới.');
+    }
+  }
+
+  return decoded;
 };
 
 // [POST] /api/v1/portal/debt-action/verify-pin/:token
@@ -3060,7 +3091,7 @@ const verifyPortalDebtActionPin = async (req, res, next) => {
       throw new BadRequestError('Mã PIN bảo mật không chính xác. Vui lòng thử lại.');
     }
 
-    const actionToken = signDebtActionToken(portalLink.id, portalLink.userId);
+    const actionToken = signDebtActionToken(portalLink.id, portalLink.userId, portalLink.user?.pin || '');
 
     res.json({
       success: true,
@@ -3258,7 +3289,7 @@ const getPortalDebtActionBootstrap = async (req, res, next) => {
       throw new NotFoundError('Đường dẫn không tồn tại hoặc đã bị khóa.');
     }
 
-    verifyDebtActionSession(req, portalLink);
+    await verifyDebtActionSession(req, portalLink);
 
     const customerIds = portalLink.customers.map(c => c.customerId);
     const userId = portalLink.userId;
@@ -3369,7 +3400,7 @@ const submitPortalCollectDebt = async (req, res, next) => {
       throw new NotFoundError('Đường dẫn không tồn tại hoặc đã bị khóa.');
     }
 
-    verifyDebtActionSession(req, portalLink);
+    await verifyDebtActionSession(req, portalLink);
 
     if (!customerId) {
       throw new BadRequestError('Vui lòng chọn khách hàng.');
@@ -3661,7 +3692,7 @@ const submitPortalCreateDebt = async (req, res, next) => {
       throw new NotFoundError('Đường dẫn không tồn tại hoặc đã bị khóa.');
     }
 
-    verifyDebtActionSession(req, portalLink);
+    await verifyDebtActionSession(req, portalLink);
 
     if (!customerId) {
       throw new BadRequestError('Vui lòng chọn khách hàng.');
@@ -3808,13 +3839,22 @@ const submitPortalCreateDebt = async (req, res, next) => {
       }
     }
 
+    // Theo dõi ngầm ngày cuối tháng: Nếu vừa nhập công nợ ngày cuối cùng trong tháng -> tự động quét đồng bộ giá cả tháng cho nhà hàng này
+    let monthlyPriceAudit = null;
+    try {
+      monthlyPriceAudit = await auditCustomerMonthlyPrices(customerId, txDate);
+    } catch (auditErr) {
+      console.warn('[PORTAL_CREATE_DEBT] Bỏ qua quét đồng bộ giá cuối tháng:', auditErr?.message);
+    }
+
     res.json({
       success: true,
       message: 'Ghi nợ đơn hàng thành công.',
       data: {
         ...transaction,
         invoice: invoiceRecord,
-      }
+      },
+      monthlyPriceAudit,
     });
   } catch (err) {
     next(err);
@@ -3840,7 +3880,7 @@ const submitPortalUpdateDebt = async (req, res, next) => {
       throw new NotFoundError('Đường dẫn không tồn tại hoặc đã bị khóa.');
     }
 
-    verifyDebtActionSession(req, portalLink);
+    await verifyDebtActionSession(req, portalLink);
 
     const allowedIds = portalLink.customers.map(c => c.customerId);
     const existingTx = await prisma.transaction.findFirst({
@@ -3974,10 +4014,19 @@ const submitPortalUpdateDebt = async (req, res, next) => {
       transactionId
     });
 
+    // Theo dõi ngầm ngày cuối tháng: Nếu vừa cập nhật đơn nợ ngày cuối cùng trong tháng -> tự động quét đồng bộ giá cả tháng cho nhà hàng này
+    let monthlyPriceAudit = null;
+    try {
+      monthlyPriceAudit = await auditCustomerMonthlyPrices(existingTx.customerId, updatedTx?.date || existingTx.date);
+    } catch (auditErr) {
+      console.warn('[PORTAL_UPDATE_DEBT] Bỏ qua quét đồng bộ giá cuối tháng:', auditErr?.message);
+    }
+
     res.json({
       success: true,
       message: 'Cập nhật đơn nợ thành công.',
-      data: updatedTx
+      data: updatedTx,
+      monthlyPriceAudit,
     });
   } catch (err) {
     next(err);
@@ -3994,7 +4043,7 @@ const submitPortalDeleteDebt = async (req, res, next) => {
       include: { customers: true }
     });
     if (!portalLink || !portalLink.isActive) throw new NotFoundError('Đường dẫn không tồn tại.');
-    verifyDebtActionSession(req, portalLink);
+    await verifyDebtActionSession(req, portalLink);
 
     const allowedIds = portalLink.customers.map(c => c.customerId);
     const tx = await prisma.transaction.findFirst({
@@ -4035,7 +4084,7 @@ const submitPortalDeletePayment = async (req, res, next) => {
       include: { customers: true }
     });
     if (!portalLink || !portalLink.isActive) throw new NotFoundError('Đường dẫn không tồn tại.');
-    verifyDebtActionSession(req, portalLink);
+    await verifyDebtActionSession(req, portalLink);
 
     const allowedIds = portalLink.customers.map(c => c.customerId);
     const payment = await prisma.payment.findFirst({

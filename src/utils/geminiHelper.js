@@ -114,6 +114,46 @@ const uploadBufferToGeminiFileApi = async (buffer, mimeType, apiKey = process.en
   }
 };
 
+// Danh sách model mặc định: ưu tiên 2.5-flash, dự phòng 2.5-pro giữ nguyên chất lượng đọc chữ/cân, bản lite chỉ dùng cuối cùng (đã gỡ 2.0-flash bị 404)
+const DEFAULT_GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite'];
+
+/**
+ * Chuẩn hóa generationConfig theo từng dòng model Gemini 2.5+:
+ * - Đảm bảo đủ ngân sách suy luận (thinkingBudget) mặc định 2048 thay vì bị bóp 1024 gây mất số cân
+ * - Không bao giờ truyền thinkingBudget=0 vào gemini-2.5-pro (API sẽ báo lỗi 400)
+ * - Tự động nới maxOutputTokens tối thiểu = thinkingBudget + 4096 để không bao giờ bị cắt cụt JSON
+ */
+const buildEffectiveGenerationConfig = (model, generationConfig = {}) => {
+  const effectiveGenConfig = {
+    responseMimeType: 'application/json',
+    ...generationConfig,
+  };
+
+  if (/^gemini-2\.5/i.test(model)) {
+    const rawThinking = effectiveGenConfig.thinkingConfig
+      ? { ...effectiveGenConfig.thinkingConfig }
+      : { thinkingBudget: 2048 };
+
+    // Gemini 2.5 Pro bắt buộc phải bật suy luận (không hỗ trợ thinkingBudget = 0)
+    if (/^gemini-2\.5-pro/i.test(model) && rawThinking.thinkingBudget === 0) {
+      rawThinking.thinkingBudget = 1024;
+    }
+
+    effectiveGenConfig.thinkingConfig = rawThinking;
+
+    // Trong Gemini 2.5, maxOutputTokens = thinkingTokens + JSON output -> luôn chừa ít nhất 4096 token cho JSON
+    const budget = Number(rawThinking.thinkingBudget);
+    if (Number.isFinite(budget) && budget > 0) {
+      const minRequiredTokens = budget + 4096;
+      if (!effectiveGenConfig.maxOutputTokens || effectiveGenConfig.maxOutputTokens < minRequiredTokens) {
+        effectiveGenConfig.maxOutputTokens = minRequiredTokens;
+      }
+    }
+  }
+
+  return effectiveGenConfig;
+};
+
 /**
  * Hàm gọi Google Gemini API với cơ chế tự động thử lại (Retry with exponential backoff)
  * và chuyển đổi model dự phòng khi gặp lỗi 503 (Overloaded) hoặc 429 (Rate Limit).
@@ -122,7 +162,7 @@ const callGeminiWithRetry = async ({
   contents,
   systemInstruction = null,
   generationConfig = {},
-  models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'],
+  models = DEFAULT_GEMINI_MODELS,
   apiKey = process.env.GEMINI_API_KEY,
   maxRetries = 3,
   timeoutMs = 60000,
@@ -141,14 +181,7 @@ const callGeminiWithRetry = async ({
         try {
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${activeKey}`;
 
-          const effectiveGenConfig = {
-            responseMimeType: 'application/json',
-            ...generationConfig,
-          };
-          // Giới hạn thinkingBudget cho dòng gemini-2.5-* để tránh AI đốt sạch 8192 token vào suy nghĩ ngầm rồi cắt cụt JSON đầu ra
-          if (/^gemini-2\.5/i.test(model) && !effectiveGenConfig.thinkingConfig) {
-            effectiveGenConfig.thinkingConfig = { thinkingBudget: 1024 };
-          }
+          const effectiveGenConfig = buildEffectiveGenerationConfig(model, generationConfig);
 
           const payload = {
             contents,
@@ -197,6 +230,9 @@ const callGeminiWithRetry = async ({
                 throw new Error(`Gemini bị cắt cụt JSON do MAX_TOKENS trên model ${model}.`);
               }
             }
+            if (model !== models[0]) {
+              console.warn(`[GEMINI_FALLBACK] Đã chuyển sang model dự phòng ${model} (model chính ${models[0]} gặp sự cố).`);
+            }
             return {
               text,
               finishReason,
@@ -241,6 +277,8 @@ const callGeminiWithRetry = async ({
 };
 
 module.exports = {
+  DEFAULT_GEMINI_MODELS,
+  buildEffectiveGenerationConfig,
   callGeminiWithRetry,
   uploadBufferToGeminiFileApi,
 };

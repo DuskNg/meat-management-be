@@ -1602,13 +1602,13 @@ const getUnsignedDebts = async (req, res, next) => {
       });
     }
 
-    // 2. Truy vấn các đơn công nợ chưa có ký nhận ([Chưa ký nhận] hoặc hasSignature = false mà chưa có [Đã ký nhận])
+    // 2. Truy vấn các đơn công nợ chưa có ký nhận ([Chưa ký nhận] trên ghi chú hoặc ảnh hóa đơn gắn hasSignature = false mà chưa có [Đã ký nhận])
     const rawUnsigned = await prisma.transaction.findMany({
       where: {
         customerId: { in: Array.from(signatureRequiredCustIds) },
         OR: [
           { note: { contains: '[Chưa ký nhận]', mode: 'insensitive' } },
-          { hasSignature: false },
+          { invoices: { some: { hasSignature: false } } },
         ],
       },
       orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
@@ -1669,9 +1669,20 @@ const markTransactionSigned = async (req, res, next) => {
       where: { id },
       data: {
         note: updatedNote,
-        hasSignature: true,
       },
     });
+
+    // Đồng bộ cờ hasSignature = true cho toàn bộ ảnh hóa đơn và phiếu nhân viên gắn với đơn công nợ này
+    await Promise.all([
+      prisma.transactionInvoice.updateMany({
+        where: { transactionId: id },
+        data: { hasSignature: true },
+      }),
+      prisma.staffSubmission.updateMany({
+        where: { transactionId: id },
+        data: { hasSignature: true },
+      }),
+    ]);
 
     notifyCustomerUpdate(userId, 'TRANSACTION_SIGNED', {
       transactionId: id,
