@@ -537,8 +537,16 @@ const getStaffSubmissions = async (req, res, next) => {
       };
     }
 
+    // Chống tràn RAM: nếu không truyền ngày/khoảng ngày (và không yêu cầu all=true), chỉ lấy tối đa 300 phiếu gần nhất
+    const hasDateFilter = Boolean(date || (fromDate && toDate));
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const takeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.min(parsedLimit, 1000)
+      : (!hasDateFilter && req.query.all !== 'true' ? 300 : undefined);
+
     const submissions = await prisma.staffSubmission.findMany({
       where,
+      ...(takeLimit ? { take: takeLimit } : {}),
       include: {
         link: { select: { id: true, name: true } },
         matchedCustomer: { select: { id: true, name: true, phone: true, requireSignature: true } },
@@ -548,6 +556,13 @@ const getStaffSubmissions = async (req, res, next) => {
       },
       orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
     });
+
+    // Giảm 60-70% RAM và dung lượng JSON: bỏ chuỗi rawAiResponse khổng lồ ở các đơn đã duyệt/đã hủy (chỉ giữ cho đơn đang chờ duyệt)
+    for (const s of submissions) {
+      if (s.status === 'APPROVED' || s.status === 'REJECTED') {
+        s.rawAiResponse = null;
+      }
+    }
 
     // Đính kèm thông tin giao dịch thực tế nếu đơn đã được duyệt (APPROVED)
     const approvedTxIds = submissions

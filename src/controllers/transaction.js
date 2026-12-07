@@ -354,8 +354,16 @@ const getTransactions = async (req, res, next) => {
       whereClause.date = { gte: startUTC, lte: endUTC };
     }
 
+    // Chống tràn RAM Render: nếu không lọc theo khách/ngày/tháng/hôm nay (và không yêu cầu all=true), giới hạn tối đa 500 đơn gần nhất
+    const hasNarrowFilter = Boolean(customerId || createdBy || date || month || todayOnly === 'true');
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const takeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.min(parsedLimit, 2000)
+      : (!hasNarrowFilter && req.query.all !== 'true' ? 500 : undefined);
+
     const transactions = await prisma.transaction.findMany({
       where: whereClause,
+      ...(takeLimit ? { take: takeLimit } : {}),
       include: {
         customer: {
           select: {

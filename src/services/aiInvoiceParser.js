@@ -1194,10 +1194,12 @@ const fetchFileAsBase64 = async (url) => {
 
         const rawMime = isVideo ? 'video/mp4' : (url.endsWith('.png') ? 'image/png' : 'image/jpeg');
         const opt = await optimizeImageBufferForGemini(buffer, rawMime);
+        // Với video > 2MB: không tạo chuỗi base64 sẵn để tránh nhân đôi RAM (sẽ đẩy trực tiếp Buffer qua Gemini File API)
+        const shouldSkipEagerBase64 = opt.mimeType.startsWith('video/') && opt.buffer.length > 2 * 1024 * 1024;
         return {
           mimeType: opt.mimeType,
           buffer: opt.buffer,
-          base64Data: opt.buffer.toString('base64'),
+          base64Data: shouldSkipEagerBase64 ? null : opt.buffer.toString('base64'),
         };
       }
     } catch (fsErr) {
@@ -1254,10 +1256,12 @@ const fetchFileAsBase64 = async (url) => {
   }
 
   const opt = await optimizeImageBufferForGemini(buffer, mimeType);
+  // Với video > 2MB: không tạo chuỗi base64 sẵn để tránh nhân đôi RAM (sẽ đẩy trực tiếp Buffer qua Gemini File API)
+  const shouldSkipEagerBase64 = opt.mimeType.startsWith('video/') && opt.buffer.length > 2 * 1024 * 1024;
   return {
     mimeType: opt.mimeType,
     buffer: opt.buffer,
-    base64Data: opt.buffer.toString('base64'),
+    base64Data: shouldSkipEagerBase64 ? null : opt.buffer.toString('base64'),
   };
 };
 
@@ -1574,14 +1578,9 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
   + Nhà cung cấp / Lò mổ: "is_import": true, "is_return": false, "note": "Nhập hàng", bóc tách tên nhà cung cấp vào customer_name.`;
     }
 
-    // 5. Chuẩn bị media part: video > 4MB ưu tiên tải qua Gemini File API để nhẹ RAM và ổn định hơn
-    let mediaPart = {
-      inlineData: {
-        mimeType: filePayload.mimeType,
-        data: filePayload.base64Data,
-      },
-    };
-    if (isVideo && filePayload.buffer && filePayload.buffer.length > 4 * 1024 * 1024) {
+    // 5. Chuẩn bị media part: video > 2MB ưu tiên tải thẳng Buffer qua Gemini File API (không mã hóa Base64 gây tràn RAM Render)
+    let mediaPart = null;
+    if (isVideo && filePayload.buffer && filePayload.buffer.length > 2 * 1024 * 1024) {
       const uploadedFile = await uploadBufferToGeminiFileApi(filePayload.buffer, filePayload.mimeType, process.env.GEMINI_API_KEY);
       if (uploadedFile && uploadedFile.fileUri) {
         mediaPart = {
@@ -1590,7 +1589,20 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
             fileUri: uploadedFile.fileUri,
           },
         };
+        // Giải phóng ngay Buffer video khỏi RAM sau khi đã upload lên Gemini File API
+        filePayload.buffer = null;
       }
+    }
+    if (!mediaPart) {
+      const inlineBase64 = filePayload.base64Data || (filePayload.buffer ? filePayload.buffer.toString('base64') : '');
+      mediaPart = {
+        inlineData: {
+          mimeType: filePayload.mimeType,
+          data: inlineBase64,
+        },
+      };
+      // Giải phóng Buffer nhị phân gốc khi đã có inlineData để giảm đỉnh RAM
+      filePayload.buffer = null;
     }
 
     // Lưu ngữ cảnh media/prompt để dự phòng gọi nhanh lại nếu kết quả lần 1 bị rỗng hoàn toàn
@@ -1742,6 +1754,8 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
         console.warn(`[AI_PARSER] Quét lại nhanh thất bại cho ${submissionId}:`, retryErr.message);
       }
     }
+    // Giải phóng ngay ngữ cảnh media/base64 để GC thu hồi RAM sớm
+    retryMediaContext = null;
 
     // Kiểm tra xem ảnh có bố cục của một hóa đơn bán hàng hợp lệ không
     const isValidInvoice = isVideo || parsedJson.is_valid_invoice !== false;
