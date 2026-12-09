@@ -11,6 +11,7 @@ router.use(requirePermission('canManageEmployees'));
 
 // API CRUD Nhân viên
 router.get('/', employeeController.getEmployees);
+router.get('/salary-cycle-due', employeeController.getSalaryCycleDueEmployees);
 router.post('/', employeeController.createEmployee);
 router.put('/:id', employeeController.updateEmployee);
 router.delete('/:id', employeeController.deleteEmployee);

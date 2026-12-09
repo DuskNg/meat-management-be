@@ -6,6 +6,111 @@ const { logActivity } = require('../utils/activityLogger');
 
 const PORTAL_SESSION_SECRET = process.env.JWT_PORTAL_SECRET || process.env.JWT_ACCESS_SECRET || 'meat_manager_portal_secret_key_2026';
 
+// Helper chuẩn hóa một ngày bất kỳ sang mốc 00:00:00 UTC của ngày lịch Việt Nam (UTC+7)
+const toVNDateOnlyUTC = (dateInput) => {
+  if (!dateInput) return null;
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) return null;
+  const vn = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+  return new Date(Date.UTC(vn.getUTCFullYear(), vn.getUTCMonth(), vn.getUTCDate()));
+};
+
+const addCalendarDaysUTC = (utcMidnightDate, days) => {
+  return new Date(utcMidnightDate.getTime() + days * 24 * 60 * 60 * 1000);
+};
+
+const formatDateDMYFromUTC = (utcMidnightDate) => {
+  if (!utcMidnightDate) return '';
+  const dd = String(utcMidnightDate.getUTCDate()).padStart(2, '0');
+  const mm = String(utcMidnightDate.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = utcMidnightDate.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+};
+
+const formatDateISOFromUTC = (utcMidnightDate) => {
+  if (!utcMidnightDate) return '';
+  const dd = String(utcMidnightDate.getUTCDate()).padStart(2, '0');
+  const mm = String(utcMidnightDate.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = utcMidnightDate.getUTCFullYear();
+  return `${yyyy}-${mm}-${dd}`;
+};
+
+// Helper chuẩn hóa giá trị chu kỳ trả lương theo ngày (null = theo tháng, 1..31 = định kỳ theo số ngày)
+const parseSalaryCycleDays = (rawVal) => {
+  if (rawVal === undefined) return undefined;
+  if (rawVal === null || rawVal === '' || rawVal === 0 || rawVal === '0') return null;
+  const num = parseInt(rawVal, 10);
+  if (!Number.isFinite(num) || num < 1 || num > 31) {
+    throw new BadRequestError('Chu kỳ trả lương theo ngày phải là số nguyên từ 1 đến 31 ngày.');
+  }
+  return num;
+};
+
+/**
+ * Tính toán trạng thái kỳ lương định kỳ (ví dụ 10 ngày/lần) cho một nhân viên trong THÁNG HIỆN TẠI.
+ * - Mốc gốc luôn bắt đầu từ ngày đầu tháng hiện tại (01/MM/YYYY);
+ *   chỉ lấy startDate nếu nhân viên mới vào làm giữa tháng hiện tại (startDate > đầu tháng).
+ * - Nếu trong tháng hiện tại đã có lượt trả lương (status = PAID, toDate/paidAt >= đầu tháng):
+ *   kỳ tiếp theo bắt đầu từ ngày kế tiếp sau lượt trả gần nhất.
+ * - Ví dụ: NV vào làm từ 10/10, đang ở tháng 12 (chưa trả trong T12), chu kỳ 10 ngày:
+ *   => Kỳ 1 là 01/12 -> 10/12 (hôm nay 08/12 => Còn 2 ngày, đúng 10/12 => Đến kỳ hôm nay).
+ *   Sau khi trả xong đến 10/12 => Kỳ 2 tự nhảy sang 11/12 -> 20/12 và tự động tắt báo!
+ */
+const evaluateEmployeeSalaryCycle = (emp, latestPaidPayment = null, nowDate = new Date()) => {
+  const cycleDays = Number(emp?.salaryCycleDays || 0);
+  if (!Number.isFinite(cycleDays) || cycleDays <= 0) return null;
+
+  const todayVN = toVNDateOnlyUTC(nowDate);
+  if (!todayVN) return null;
+
+  const curYear = todayVN.getUTCFullYear();
+  const curMonth = todayVN.getUTCMonth(); // 0-indexed
+  const monthStartUTC = new Date(Date.UTC(curYear, curMonth, 1));
+  const monthEndUTC = new Date(Date.UTC(curYear, curMonth + 1, 0));
+
+  // Mốc bắt đầu của tháng hiện tại: đầu tháng (01/MM), hoặc startDate nếu NV mới vào giữa tháng hiện tại
+  const startDateUTC = toVNDateOnlyUTC(emp.startDate);
+  let periodStartUTC = monthStartUTC;
+  if (startDateUTC && startDateUTC.getTime() > monthStartUTC.getTime()) {
+    periodStartUTC = startDateUTC;
+  }
+
+  let lastPaidToUTC = null;
+  if (latestPaidPayment) {
+    lastPaidToUTC = toVNDateOnlyUTC(latestPaidPayment.toDate || latestPaidPayment.paidAt || latestPaidPayment.createdAt);
+    // Chỉ dịch mốc kỳ nếu lượt trả gần nhất đã trả tới một ngày trong (hoặc sau) tháng hiện tại
+    if (lastPaidToUTC && lastPaidToUTC.getTime() >= periodStartUTC.getTime()) {
+      periodStartUTC = addCalendarDaysUTC(lastPaidToUTC, 1);
+    }
+  }
+
+  // Tính ngày đến kỳ = periodStart + (cycleDays - 1), kẹp không vượt quá ngày cuối tháng nếu periodStart nằm trong tháng hiện tại
+  let nextDueUTC = addCalendarDaysUTC(periodStartUTC, cycleDays - 1);
+  if (periodStartUTC.getTime() <= monthEndUTC.getTime() && nextDueUTC.getTime() > monthEndUTC.getTime()) {
+    nextDueUTC = monthEndUTC;
+  }
+
+  const daysRemaining = Math.round((nextDueUTC.getTime() - todayVN.getTime()) / (24 * 60 * 60 * 1000));
+  const isDue = daysRemaining <= 0;
+  const isOverdue = daysRemaining < 0;
+  const overdueDays = isOverdue ? Math.abs(daysRemaining) : 0;
+
+  return {
+    salaryCycleDays: cycleDays,
+    periodFromDate: formatDateISOFromUTC(periodStartUTC),
+    periodToDate: formatDateISOFromUTC(nextDueUTC),
+    periodFromDisplay: formatDateDMYFromUTC(periodStartUTC),
+    periodToDisplay: formatDateDMYFromUTC(nextDueUTC),
+    nextDueDate: formatDateISOFromUTC(nextDueUTC),
+    nextDueDisplay: formatDateDMYFromUTC(nextDueUTC),
+    lastPaidToDate: lastPaidToUTC ? formatDateISOFromUTC(lastPaidToUTC) : null,
+    daysRemaining,
+    isDue,
+    isOverdue,
+    overdueDays,
+  };
+};
+
 // Helper lấy tổng số ngày của một tháng bất kỳ
 const getDaysInMonth = (year, month) => {
   return new Date(year, month, 0).getDate();
@@ -326,6 +431,32 @@ const getEmployees = async (req, res, next) => {
       },
     });
 
+    // Lấy lượt trả lương gần nhất cho các nhân viên có chu kỳ trả lương theo ngày (1 query duy nhất, không N+1)
+    const cycleEmployeeIds = employees
+      .filter((e) => Number(e.salaryCycleDays || 0) > 0)
+      .map((e) => e.id);
+    const latestPaidByEmpId = new Map();
+    if (cycleEmployeeIds.length > 0) {
+      const cyclePayments = await prisma.salaryPayment.findMany({
+        where: {
+          employeeId: { in: cycleEmployeeIds },
+          status: 'PAID',
+        },
+        select: {
+          employeeId: true,
+          toDate: true,
+          paidAt: true,
+          createdAt: true,
+        },
+        orderBy: [{ toDate: 'desc' }, { paidAt: 'desc' }, { createdAt: 'desc' }],
+      });
+      for (const cp of cyclePayments) {
+        if (!latestPaidByEmpId.has(cp.employeeId)) {
+          latestPaidByEmpId.set(cp.employeeId, cp);
+        }
+      }
+    }
+
     const totalDaysInMonth = dateParsed ? getDaysInMonth(dateParsed.year, dateParsed.month) : 30;
 
     // Lấy thông tin ngày tháng hiện tại để tính lương luỹ kế đến ngày hiện tại
@@ -477,9 +608,12 @@ const getEmployees = async (req, res, next) => {
 
       // Loại bỏ attendances và payments, giữ lại danh sách advances và leaves để tách từng lần ứng và ngày nghỉ
       const { attendances, payments, ...rest } = emp;
+      const salaryCycleStatus = evaluateEmployeeSalaryCycle(emp, latestPaidByEmpId.get(emp.id) || null, now);
 
       return {
         ...rest,
+        salaryCycleDays: emp.salaryCycleDays || null,
+        salaryCycleStatus,
         baseSalary,
         advances: formattedAdvances,
         leaves: formattedLeaves,
@@ -533,7 +667,7 @@ const getEmployees = async (req, res, next) => {
 // 2. Tạo mới nhân viên
 const createEmployee = async (req, res, next) => {
   try {
-    const { name, phone, address, role, baseSalary, startDate } = req.body;
+    const { name, phone, address, role, baseSalary, startDate, salaryCycleDays } = req.body;
     const userId = req.effectiveUserId;
 
     if (!name || name.trim() === '') {
@@ -542,6 +676,8 @@ const createEmployee = async (req, res, next) => {
     if (baseSalary === undefined || parseFloat(baseSalary) < 0) {
       throw new BadRequestError('Lương cơ bản không hợp lệ.');
     }
+
+    const parsedCycleDays = parseSalaryCycleDays(salaryCycleDays);
 
     let parsedStartDate = null;
     if (startDate) {
@@ -568,6 +704,7 @@ const createEmployee = async (req, res, next) => {
         role: role ? role.trim() : null,
         baseSalary: parseFloat(baseSalary),
         startDate: parsedStartDate,
+        salaryCycleDays: parsedCycleDays === undefined ? null : parsedCycleDays,
         accessCode: newAccessCode,
       },
     });
@@ -591,7 +728,7 @@ const createEmployee = async (req, res, next) => {
 const updateEmployee = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, phone, address, role, baseSalary, startDate } = req.body;
+    const { name, phone, address, role, baseSalary, startDate, salaryCycleDays } = req.body;
     const userId = req.effectiveUserId;
 
     const employee = await prisma.employee.findFirst({
@@ -601,6 +738,8 @@ const updateEmployee = async (req, res, next) => {
     if (!employee) {
       throw new NotFoundError('Không tìm thấy nhân viên hoặc bạn không có quyền sửa.');
     }
+
+    const parsedCycleDays = parseSalaryCycleDays(salaryCycleDays);
 
     let parsedStartDate = undefined;
     if (startDate !== undefined) {
@@ -623,6 +762,7 @@ const updateEmployee = async (req, res, next) => {
         role: role !== undefined ? (role ? role.trim() : null) : undefined,
         baseSalary: baseSalary !== undefined ? parseFloat(baseSalary) : undefined,
         startDate: parsedStartDate !== undefined ? parsedStartDate : undefined,
+        salaryCycleDays: parsedCycleDays !== undefined ? parsedCycleDays : undefined,
       },
     });
 
@@ -1703,11 +1843,98 @@ const regenerateSalaryAccessCode = async (req, res, next) => {
   }
 };
 
+// Lấy danh sách nhân viên đến kỳ trả lương định kỳ theo ngày (ví dụ 10 ngày/lần)
+const getSalaryCycleDueEmployees = async (req, res, next) => {
+  try {
+    const userId = req.effectiveUserId;
+    const cycleEmployees = await prisma.employee.findMany({
+      where: {
+        userId,
+        isActive: true,
+        salaryCycleDays: { gt: 0 },
+      },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        role: true,
+        baseSalary: true,
+        startDate: true,
+        salaryCycleDays: true,
+        createdAt: true,
+      },
+      orderBy: { name: 'asc' },
+    });
+
+    if (cycleEmployees.length === 0) {
+      return res.status(200).json({
+        success: true,
+        data: { totalDueCount: 0, items: [] },
+      });
+    }
+
+    const empIds = cycleEmployees.map((e) => e.id);
+    const paidPayments = await prisma.salaryPayment.findMany({
+      where: {
+        employeeId: { in: empIds },
+        status: 'PAID',
+      },
+      select: {
+        employeeId: true,
+        toDate: true,
+        paidAt: true,
+        createdAt: true,
+      },
+      orderBy: [{ toDate: 'desc' }, { paidAt: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    const latestPaidByEmpId = new Map();
+    for (const p of paidPayments) {
+      if (!latestPaidByEmpId.has(p.employeeId)) {
+        latestPaidByEmpId.set(p.employeeId, p);
+      }
+    }
+
+    const now = new Date();
+    const dueItems = [];
+    for (const emp of cycleEmployees) {
+      const cycleStatus = evaluateEmployeeSalaryCycle(emp, latestPaidByEmpId.get(emp.id) || null, now);
+      if (cycleStatus && cycleStatus.isDue) {
+        dueItems.push({
+          employeeId: emp.id,
+          id: emp.id,
+          name: emp.name,
+          phone: emp.phone,
+          role: emp.role,
+          baseSalary: parseFloat(emp.baseSalary || 0),
+          startDate: emp.startDate,
+          ...cycleStatus,
+        });
+      }
+    }
+
+    // Sắp xếp người quá hạn nhiều nhất lên đầu
+    dueItems.sort((a, b) => a.daysRemaining - b.daysRemaining);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        totalDueCount: dueItems.length,
+        items: dueItems,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getEligibleDaysForEmployee,
+  evaluateEmployeeSalaryCycle,
   calculateCarryOver,
   ensureSalaryPortalCodes,
   getEmployees,
+  getSalaryCycleDueEmployees,
   createEmployee,
   updateEmployee,
   deleteEmployee,
