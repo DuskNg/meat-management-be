@@ -282,9 +282,72 @@ const normalizeCustomerAliasText = (rawName) => {
 };
 
 /**
+ * Kiểm tra xem một cặp alias khách hàng (rawAlias -> targetCustomerId) có bị nhiễm độc chéo hay không:
+ * - Bị coi là nhiễm độc nếu rawAlias (sau khi chuẩn hóa bỏ ngoặc/dấu) trùng 100% với tên của MỘT KHÁCH HÀNG THẬT KHÁC
+ *   (ví dụ "Bếp hàng xóm 2(b2)" trỏ sang "Chị hạnh sân bóng hà trì") HOẶC trùng tên Nhà cung cấp (ví dụ "Minh thuần").
+ */
+const isPoisonedCustomerAlias = (rawAlias, targetCustomerId, customers = [], suppliers = []) => {
+  const norm = normalizeCustomerAliasText(rawAlias);
+  if (!norm) return true;
+
+  const targetCust = (customers || []).find((c) => c.id === targetCustomerId);
+  if (targetCust) {
+    const targetNorm = normalizeCustomerAliasText(targetCust.name);
+    if (targetNorm && (targetNorm.normalizedAlias === norm.normalizedAlias || targetNorm.compactAlias === norm.compactAlias)) {
+      return false;
+    }
+  }
+
+  // Trùng tên nhà cung cấp đang hoạt động -> cấm tuyệt đối
+  const conflictSupplier = (suppliers || []).find((s) => {
+    if (s.isActive === false) return false;
+    const sNorm = normalizeCustomerAliasText(s.name);
+    return sNorm && (sNorm.normalizedAlias === norm.normalizedAlias || sNorm.compactAlias === norm.compactAlias);
+  });
+  if (conflictSupplier) return true;
+
+  // Trùng 100% tên của một khách hàng đang hoạt động KHÁC -> cấm tuyệt đối (dù tên có dấu ngoặc đơn/dấu cách)
+  const conflictOther = (customers || []).find((c) => {
+    if (c.id === targetCustomerId || c.isActive === false) return false;
+    const cNorm = normalizeCustomerAliasText(c.name);
+    return cNorm && (cNorm.normalizedAlias === norm.normalizedAlias || cNorm.compactAlias === norm.compactAlias);
+  });
+  return Boolean(conflictOther);
+};
+
+/**
+ * Kiểm tra xem một cặp alias món thịt (rawAlias -> targetProductId) có bị nhiễm độc chéo với sản phẩm thật khác hay không.
+ */
+const isPoisonedProductAlias = (rawAlias, targetProductId, products = []) => {
+  const norm = normalizeProductAliasText(rawAlias);
+  if (!norm) return true;
+
+  const targetProd = (products || []).find((p) => p.id === targetProductId);
+  if (targetProd) {
+    const targetNorm = normalizeProductAliasText(targetProd.name);
+    if (targetNorm && (targetNorm.normalizedAlias === norm.normalizedAlias || targetNorm.compactAlias === norm.compactAlias)) {
+      return false;
+    }
+  }
+
+  // Chặn các alias chung chung gây loạn nghiêm trọng (ví dụ "Lạm" -> "Thăn bò", "Bò" -> "Mông bò")
+  if (norm.normalizedAlias === 'lam' && targetProd && !removeDiacritics(targetProd.name.toLowerCase()).includes('lam') && !removeDiacritics(targetProd.name.toLowerCase()).includes('nam')) {
+    return true;
+  }
+  if (norm.normalizedAlias === 'bo') return true;
+
+  const conflictOther = (products || []).find((p) => {
+    if (p.id === targetProductId || p.isActive === false) return false;
+    const pNorm = normalizeProductAliasText(p.name);
+    return pNorm && (pNorm.normalizedAlias === norm.normalizedAlias || pNorm.compactAlias === norm.compactAlias);
+  });
+  return Boolean(conflictOther);
+};
+
+/**
  * Tra cứu khách hàng từ danh sách Từ điển AI tự học (CustomerAiAlias)
  */
-const matchCustomerFromAiAliases = (rawDetectedName, aliases, customers) => {
+const matchCustomerFromAiAliases = (rawDetectedName, aliases, customers, suppliers = []) => {
   if (!rawDetectedName || !Array.isArray(aliases) || aliases.length === 0 || !Array.isArray(customers) || customers.length === 0) {
     return null;
   }
@@ -292,19 +355,7 @@ const matchCustomerFromAiAliases = (rawDetectedName, aliases, customers) => {
   const norm = normalizeCustomerAliasText(rawDetectedName);
   if (!norm) return null;
 
-  // 0. BẮT BUỘC ƯU TIÊN SỐ 1 ĐẶC BIỆT: Khớp chính xác 100% từ Bảng từ điển AI tự học (CustomerAiAlias)
-  // Nếu người dùng đã dạy alias cho chữ viết tay này (ví dụ: 'Hạnh' -> 'Chị hạnh sân bóng hà trì'), BẮT BUỘC ưu tiên alias đã học!
-  const exactAlias = aliases.find(
-    (a) => a.normalizedAlias === norm.normalizedAlias || (a.compactAlias && a.compactAlias === norm.compactAlias)
-  );
-  if (exactAlias) {
-    const foundCust = customers.find((c) => c.id === exactAlias.customerId && c.isActive !== false);
-    if (foundCust && !isCustomerNameContradictory(rawDetectedName, foundCust.name)) {
-      return { customer: foundCust, alias: exactAlias };
-    }
-  }
-
-  // 0b. Khớp chính xác 100% với tên một khách hàng có thật đang hoạt động trong DB
+  // 0a. Ưu tiên tuyệt đối: Nếu tên AI đọc ra khớp chính xác 100% tên một khách hàng đang hoạt động -> giữ nguyên khách thật, không cho alias nhiễm độc ghi đè!
   const exactCustomer = customers.find((c) => {
     if (c.isActive === false) return false;
     const cNorm = normalizeCustomerAliasText(c.name);
@@ -315,9 +366,21 @@ const matchCustomerFromAiAliases = (rawDetectedName, aliases, customers) => {
     return { customer: exactCustomer, alias: null, isExactMatch: true };
   }
 
-  // 2. Khớp cụm từ khóa đã học (chỉ áp dụng cho alias có độ dài >= 4 ký tự để tránh khớp nhầm từ ngắn)
+  // 0b. Khớp chính xác 100% từ Bảng từ điển AI tự học (CustomerAiAlias), bỏ qua tuyệt đối các alias bị nhiễm độc chéo
+  const exactAlias = aliases.find(
+    (a) => (a.normalizedAlias === norm.normalizedAlias || (a.compactAlias && a.compactAlias === norm.compactAlias)) &&
+      !isPoisonedCustomerAlias(a.rawAlias || a.normalizedAlias, a.customerId, customers, suppliers)
+  );
+  if (exactAlias) {
+    const foundCust = customers.find((c) => c.id === exactAlias.customerId && c.isActive !== false);
+    if (foundCust && !isCustomerNameContradictory(rawDetectedName, foundCust.name)) {
+      return { customer: foundCust, alias: exactAlias };
+    }
+  }
+
+  // 2. Khớp cụm từ khóa đã học (chỉ áp dụng cho alias có độ dài >= 4 ký tự và không bị nhiễm độc)
   const sortedAliases = [...aliases]
-    .filter((a) => a.compactAlias && a.compactAlias.length >= 4)
+    .filter((a) => a.compactAlias && a.compactAlias.length >= 4 && !isPoisonedCustomerAlias(a.rawAlias || a.normalizedAlias, a.customerId, customers, suppliers))
     .sort((a, b) => (b.compactAlias.length - a.compactAlias.length) || ((b.usageCount || 0) - (a.usageCount || 0)));
 
   const detectedWords = norm.normalizedAlias.split(' ').filter(Boolean);
@@ -354,22 +417,37 @@ const learnCustomerAiAlias = async (userId, rawDetectedName, customerId, exclude
     if (!customer) return null;
     if (isCustomerNameContradictory(rawDetectedName, customer.name)) return null;
 
-    // CHẶN TUYỆT ĐỐI ĐẦU ĐỘC TỪ ĐIỂN: Nếu tên chữ viết tay (rawDetectedName) trùng khớp 100% với tên của một khách hàng có thật khác trong DB
-    // (ví dụ: bóc tách ra "Na sườn lẩu" nhưng người dùng bấm nhầm "Hà trì"),
-    // TUYỆT ĐỐI không được phép lưu vào bảng CustomerAiAlias vì sẽ làm hỏng dữ liệu của khách hàng thật đó!
-    const allUserCustomers = await prisma.customer.findMany({
-      where: { userId, isActive: true },
-      select: { id: true, name: true, _count: { select: { transactions: true } } }
+    // CHẶN TUYỆT ĐỐI ĐẦU ĐỘC TỪ ĐIỂN: Kiểm tra trùng với khách hàng thật khác (chuẩn hóa đồng nhất cả dấu ngoặc đơn) hoặc trùng Nhà cung cấp!
+    const [allUserCustomers, allUserSuppliers] = await Promise.all([
+      prisma.customer.findMany({
+        where: { userId, isActive: true },
+        select: { id: true, name: true, _count: { select: { transactions: true } } },
+      }),
+      prisma.supplier.findMany({
+        where: { userId, isActive: true },
+        select: { id: true, name: true },
+      }),
+    ]);
+
+    // Cấm học tên Nhà cung cấp (ví dụ "MINH THUẦN") thành alias của Khách hàng
+    const exactSupplier = allUserSuppliers.find((s) => {
+      const sNorm = normalizeCustomerAliasText(s.name);
+      return sNorm && (sNorm.normalizedAlias === norm.normalizedAlias || sNorm.compactAlias === norm.compactAlias);
     });
+    if (exactSupplier) {
+      console.warn(`[AI LEARN BLOCKED] Chặn không lưu alias '${rawDetectedName}' -> '${customer.name}' vì trùng tên Nhà cung cấp '${exactSupplier.name}'!`);
+      return null;
+    }
+
     // Chặn học nhầm tên chuỗi chung (ví dụ chỉ ghi 'Trường Hoàng' khi có >= 2 cơ sở cùng mang tên chuỗi đó)
     const chainMatches = allUserCustomers.filter((c) => {
-      const cNorm = removeDiacritics(c.name.toLowerCase().trim()).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-      return cNorm === norm.normalizedAlias || cNorm.includes(norm.normalizedAlias);
+      const cNormObj = normalizeCustomerAliasText(c.name);
+      return cNormObj && (cNormObj.normalizedAlias === norm.normalizedAlias || cNormObj.normalizedAlias.includes(norm.normalizedAlias));
     });
     if (chainMatches.length >= 2 && norm.normalizedAlias.split(' ').length <= 3) {
       const hasExactSingleMatch = allUserCustomers.some((c) => {
-        const cNorm = removeDiacritics(c.name.toLowerCase().trim()).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-        return cNorm === norm.normalizedAlias;
+        const cNormObj = normalizeCustomerAliasText(c.name);
+        return cNormObj && cNormObj.normalizedAlias === norm.normalizedAlias;
       });
       if (!hasExactSingleMatch) {
         console.warn(`[AI LEARN BLOCKED] Bỏ qua alias chung '${rawDetectedName}' vì khớp nhiều chi nhánh (${chainMatches.length} cơ sở).`);
@@ -378,23 +456,12 @@ const learnCustomerAiAlias = async (userId, rawDetectedName, customerId, exclude
     }
     const exactOther = allUserCustomers.find((c) => {
       if (c.id === customer.id) return false;
-      const cClean = removeDiacritics(c.name.toLowerCase().trim());
-      const cNoSpace = cClean.replace(/\s+/g, '');
-      return cClean === norm.normalizedAlias || cNoSpace === norm.compactAlias;
+      const cNormObj = normalizeCustomerAliasText(c.name);
+      return cNormObj && (cNormObj.normalizedAlias === norm.normalizedAlias || cNormObj.compactAlias === norm.compactAlias);
     });
     if (exactOther) {
-      const custClean = removeDiacritics(customer.name.toLowerCase().trim());
-      const isShortNameOfTarget = custClean.includes(norm.normalizedAlias) || custClean.replace(/\s+/g, '').includes(norm.compactAlias);
-      const targetTxCount = (await prisma.transaction.count({ where: { customerId: customer.id } })) || 0;
-      const otherTxCount = exactOther._count?.transactions || 0;
-
-      // Nếu tên bóc tách thực sự là tên gọi tắt của khách hàng đích VÀ khách đích có nhiều giao dịch hơn -> Cho phép học!
-      if (isShortNameOfTarget && targetTxCount >= otherTxCount) {
-        console.log(`[AI LEARN PERMITTED] Cho phép học alias '${rawDetectedName}' -> '${customer.name}' vì là tên gọi tắt hợp lệ của khách hàng thường xuyên (Target: ${targetTxCount} tx vs Other: ${otherTxCount} tx)`);
-      } else {
-        console.warn(`[AI LEARN BLOCKED] Chặn không lưu alias '${rawDetectedName}' -> '${customer.name}' vì trùng khớp 100% với khách hàng thật '${exactOther.name}'!`);
-        return null;
-      }
+      console.warn(`[AI LEARN BLOCKED] Chặn tuyệt đối không lưu alias '${rawDetectedName}' -> '${customer.name}' vì trùng khớp 100% với khách hàng thật '${exactOther.name}'!`);
+      return null;
     }
 
     const savedAlias = await prisma.customerAiAlias.upsert({
@@ -1351,7 +1418,11 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
         .slice(0, 30);
       return [...topUsed, ...recent];
     };
-    const learnedAliasesPromptList = pickBalancedAliases(customerAiAliases)
+    // Lọc sạch mọi alias nhiễm độc (trùng tên khách thật khác / trùng nhà cung cấp) trước khi đưa vào Prompt gửi Gemini
+    const safeCustomerAliases = (customerAiAliases || []).filter(
+      (a) => a && a.rawAlias && !isPoisonedCustomerAlias(a.rawAlias, a.customerId, customers, suppliers)
+    );
+    const learnedAliasesPromptList = pickBalancedAliases(safeCustomerAliases)
       .map((a) => {
         if (!a || !a.rawAlias) return null;
         const cust = customerMapById.get(a.customerId);
@@ -1361,7 +1432,10 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
       .filter(Boolean)
       .join('; ');
     const productMapById = new Map(products.map((p) => [p.id, p]));
-    const learnedProductAliasesPromptList = pickBalancedAliases(productAiAliases)
+    const safeProductAliases = (productAiAliases || []).filter(
+      (a) => a && a.rawAlias && !isPoisonedProductAlias(a.rawAlias, a.productId, products)
+    );
+    const learnedProductAliasesPromptList = pickBalancedAliases(safeProductAliases)
       .map((a) => {
         if (!a || !a.rawAlias) return null;
         const prod = productMapById.get(a.productId);
@@ -3131,8 +3205,16 @@ if (!matchedCustomerId) {
               }
     }
 
-    // Bổ trợ hành vi khách hàng (Mục 3): Chỉ chạy khi logic chuẩn ở trên chưa khớp được khách hàng (matchedCustomerId === null)
-    if (!matchedCustomerId && customerNameToMatch && rawItems.length > 0 && customerBehaviorData.profilesMap.size > 0) {
+    // Bổ trợ hành vi khách hàng (Mục 3): Chỉ chạy khi logic chuẩn chưa khớp, KHÔNG phải đơn nhập hàng và tên đọc ra KHÔNG trùng Nhà cung cấp (như MINH THUẦN)
+    const isDetectedSupplierName = Boolean(
+      customerNameToMatch &&
+      (suppliers || []).some((s) => {
+        const sNorm = normalizeCustomerAliasText(s.name);
+        const dNorm = normalizeCustomerAliasText(customerNameToMatch);
+        return sNorm && dNorm && (sNorm.normalizedAlias === dNorm.normalizedAlias || sNorm.compactAlias === dNorm.compactAlias || dNorm.normalizedAlias.includes(sNorm.normalizedAlias));
+      })
+    );
+    if (!matchedCustomerId && !isImportOrder && !isDetectedSupplierName && customerNameToMatch && rawItems.length > 0 && customerBehaviorData.profilesMap.size > 0) {
       try {
         const behaviorCustomerMatch = disambiguateCustomerByBehavior(
           customerNameToMatch,
@@ -3901,6 +3983,8 @@ module.exports = {
   parseStaffSubmission,
   matchProductByName,
   normalizeCustomerAliasText,
+  isPoisonedCustomerAlias,
+  isPoisonedProductAlias,
   matchCustomerFromAiAliases,
   learnCustomerAiAlias,
   normalizeProductAliasText,
