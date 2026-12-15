@@ -7,6 +7,7 @@ const {
   isPoisonedCustomerAlias,
   isPoisonedProductAlias,
   matchCustomerFromAiAliases,
+  calculateCustomerMatchScore,
 } = aiParser;
 
 describe('Lá Chắn Chống Nhiễm Độc Từ Điển AI (Alias Poison Guard)', () => {
@@ -61,6 +62,20 @@ describe('Lá Chắn Chống Nhiễm Độc Từ Điển AI (Alias Poison Guard)
     expect(isPoisonedProductAlias('bê', 'p3', products)).toBe(true);
     // "Lạm" trỏ về đúng "Thịt lạm" vẫn hợp lệ
     expect(isPoisonedProductAlias('Lạm', 'p2', products)).toBe(false);
+  });
+
+  it('6. Chấm điểm tên khách hàng có ghi chú ngoặc đơn: "Trung kính" khớp cao với "Bếp trung kính (zalo loantt)", không gán bừa tên 1 từ mơ hồ', () => {
+    // Tên chính ngoài ngoặc có >= 2 từ đặc trưng ("trung kinh") -> khớp điểm cao dù có "(zalo loantt)"
+    const scoreTrungKinh = calculateCustomerMatchScore('Trung kính', 'Bếp trung kính (zalo loantt)');
+    expect(scoreTrungKinh).toBeGreaterThanOrEqual(100);
+
+    // Tên chính ngoài ngoặc chỉ có 1 từ đặc trưng ("tuyet") -> KHÔNG tự động bỏ ngoặc để tránh nhầm giữa 2 "Chị Tuyết"
+    const scoreChiTuyet = calculateCustomerMatchScore('Chị Tuyết', 'Chị tuyết(toan nga thái dũng)');
+    expect(scoreChiTuyet).toBeLessThan(60);
+
+    // Nhưng khi đọc đủ cụm trong ngoặc thì vẫn khớp cao
+    const scoreToanNga = calculateCustomerMatchScore('Chị tuyết toan nga thái dũng', 'Chị tuyết(toan nga thái dũng)');
+    expect(scoreToanNga).toBeGreaterThanOrEqual(100);
   });
 });
 

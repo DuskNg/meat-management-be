@@ -370,7 +370,7 @@ const createCustomer = async (req, res, next) => {
 const updateCustomer = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, phone, address, note, isBadDebt, roundQty1Decimal, addExtra5Percent, requireSignature } = req.body;
+    const { name, phone, address, note, isBadDebt, roundQty1Decimal, addExtra5Percent, requireSignature, autoDeductPreviousOrder } = req.body;
     const userId = req.effectiveUserId;
 
     // Kiểm tra khách hàng có tồn tại và thuộc về chủ buôn này hay không
@@ -454,6 +454,7 @@ const updateCustomer = async (req, res, next) => {
         roundQty1Decimal: roundQty1Decimal !== undefined ? (roundQty1Decimal === true || roundQty1Decimal === 'true') : undefined,
         addExtra5Percent: addExtra5Percent !== undefined ? (addExtra5Percent === true || addExtra5Percent === 'true') : undefined,
         requireSignature: requireSignature !== undefined ? (requireSignature === true || requireSignature === 'true') : undefined,
+        autoDeductPreviousOrder: autoDeductPreviousOrder !== undefined ? (autoDeductPreviousOrder === true || autoDeductPreviousOrder === 'true') : undefined,
       },
     });
 
@@ -482,6 +483,9 @@ const updateCustomer = async (req, res, next) => {
     }
     if (customerExists.requireSignature !== updatedCustomer.requireSignature) {
       changes.push(`Theo dõi ký nhận đơn hàng: ${customerExists.requireSignature ? 'Bật' : 'Tắt'} ➔ ${updatedCustomer.requireSignature ? 'Bật' : 'Tắt'}`);
+    }
+    if (customerExists.autoDeductPreviousOrder !== updatedCustomer.autoDeductPreviousOrder) {
+      changes.push(`Tự động trừ đơn cũ khi thêm đơn mới: ${customerExists.autoDeductPreviousOrder ? 'Bật' : 'Tắt'} ➔ ${updatedCustomer.autoDeductPreviousOrder ? 'Bật' : 'Tắt'}`);
     }
 
     const logDetail = changes.length > 0

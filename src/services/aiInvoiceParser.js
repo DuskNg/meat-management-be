@@ -158,23 +158,9 @@ const COMMON_HONORIFICS = new Set([
   'quan', 'nha', 'hang', 'bep', 'tiem', 'cua', 'don', 'pho', 'bun', 'com'
 ]);
 
-/**
- * Thuật toán tính điểm tương đồng tổng quát (Token Specificity Scoring)
- * Đảm bảo phân biệt chính xác từng khách hàng, phạt nặng từ thừa đặc trưng
- * Ngăn chặn 100% hiện tượng lấy nhầm khách khác chỉ vì có chung 1 từ (như "Tuyết" vs "Quang Tuyết")
- */
-const calculateCustomerMatchScore = (detectedName, customerName) => {
-  if (!detectedName || !customerName) return 0;
-
-  const dNorm = removeDiacritics(String(detectedName).toLowerCase().trim())
-    .replace(/[()\-–—:+*.,/\\_]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const cNorm = removeDiacritics(String(customerName).toLowerCase().trim())
-    .replace(/[()\-–—:+*.,/\\_]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
+// Helper tính điểm tương đồng giữa 2 chuỗi đã chuẩn hóa (không dấu)
+const scoreNormalizedCustomerPair = (dNorm, cNorm) => {
+  if (!dNorm || !cNorm) return 0;
   if (dNorm === cNorm || dNorm.replace(/\s+/g, '') === cNorm.replace(/\s+/g, '')) {
     return 1000; // Trùng khớp 100% Exact Match
   }
@@ -223,6 +209,39 @@ const calculateCustomerMatchScore = (detectedName, customerName) => {
   }
 
   return Math.max(0, Math.round(score));
+};
+
+/**
+ * Thuật toán tính điểm tương đồng tổng quát (Token Specificity Scoring)
+ * Đảm bảo phân biệt chính xác từng khách hàng, phạt nặng từ thừa đặc trưng
+ * Ngăn chặn 100% hiện tượng lấy nhầm khách khác chỉ vì có chung 1 từ (như "Tuyết" vs "Quang Tuyết")
+ * Đồng thời bỏ qua phần ghi chú trong ngoặc đơn như "(zalo loantt)" nếu tên chính ngoài ngoặc đã có >= 2 từ đặc trưng
+ */
+const calculateCustomerMatchScore = (detectedName, customerName) => {
+  if (!detectedName || !customerName) return 0;
+
+  const cleanStr = (str) => removeDiacritics(String(str).toLowerCase().trim())
+    .replace(/[()\-–—:+*.,/\\_]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const dNorm = cleanStr(detectedName);
+  const cNormFull = cleanStr(customerName);
+  const fullScore = scoreNormalizedCustomerPair(dNorm, cNormFull);
+
+  // Nếu tên khách hàng có ghi chú trong ngoặc đơn (VD: "Bếp trung kính (zalo loantt)"),
+  // so khớp thêm với tên chính ngoài ngoặc KHI tên chính có >= 2 từ đặc trưng (tránh mở rộng cho tên 1 từ như "Chị tuyết(...)")
+  const strippedParens = String(customerName).replace(/\([^)]*\)/g, ' ').trim();
+  const cNormMain = cleanStr(strippedParens);
+  let mainScore = 0;
+  if (cNormMain && cNormMain !== cNormFull) {
+    const mainDistinctive = cNormMain.split(' ').filter((w) => w && !COMMON_HONORIFICS.has(w));
+    if (mainDistinctive.length >= 2) {
+      mainScore = scoreNormalizedCustomerPair(dNorm, cNormMain);
+    }
+  }
+
+  return Math.max(fullScore, mainScore);
 };
 
 
@@ -410,8 +429,9 @@ const learnCustomerAiAlias = async (userId, rawDetectedName, customerId, exclude
     const norm = normalizeCustomerAliasText(rawDetectedName);
     if (!norm) return null;
 
+    // Chỉ học alias cho khách hàng đang hoạt động (tuyệt đối KHÔNG học cho khách nợ xấu isBadDebt=true)
     const customer = await prisma.customer.findFirst({
-      where: { id: customerId, userId, isActive: true },
+      where: { id: customerId, userId, isActive: true, isBadDebt: false },
       select: { id: true, name: true, phone: true },
     });
     if (!customer) return null;
@@ -420,7 +440,7 @@ const learnCustomerAiAlias = async (userId, rawDetectedName, customerId, exclude
     // CHẶN TUYỆT ĐỐI ĐẦU ĐỘC TỪ ĐIỂN: Kiểm tra trùng với khách hàng thật khác (chuẩn hóa đồng nhất cả dấu ngoặc đơn) hoặc trùng Nhà cung cấp!
     const [allUserCustomers, allUserSuppliers] = await Promise.all([
       prisma.customer.findMany({
-        where: { userId, isActive: true },
+        where: { userId, isActive: true, isBadDebt: false },
         select: { id: true, name: true, _count: { select: { transactions: true } } },
       }),
       prisma.supplier.findMany({
@@ -1166,9 +1186,10 @@ const matchProductByName = (cleanItemName, products, customerPriceMap = new Map(
 };
 
 // Helper phát hiện và gộp lỗi lặp dòng ảo (Hallucination Repetition Loop) của Gemini AI
-// Ví dụ: AI lặp 6-20 dòng y hệt nhau kiểu [{name:"Diềm bò", quantity:null}, {name:"Diềm bò", quantity:3.5} x6]
+// Ví dụ 1: AI lặp 6-20 dòng y hệt nhau kiểu [{name:"Diềm bò", quantity:null}, {name:"Diềm bò", quantity:3.5} x6]
+// Ví dụ 2: AI lặp 2-3 dòng rỗng y hệt nhau kiểu [{name:"Tái (bò)", quantity:null, amount:null} x3]
 const collapseAiHallucinationLoop = (items = []) => {
-  if (!Array.isArray(items) || items.length < 4) return items;
+  if (!Array.isArray(items) || items.length < 2) return items;
 
   const getKey = (it) => {
     const n = removeDiacritics(String(it?.name || '').toLowerCase().trim());
@@ -1186,10 +1207,11 @@ const collapseAiHallucinationLoop = (items = []) => {
       j++;
     }
     const runLen = j - i;
-    // Nếu cùng 1 món & cùng số cân/tiền lặp liên tiếp >= 4 lần -> chắc chắn là lỗi lặp ảo của LLM, thu gọn còn 1 dòng
-    if (runLen >= 4 && cur.n) {
+    const isEmptyRow = cur.q === 'null' && cur.a === 'null';
+    // Thu gọn nếu: (a) cùng món & cùng số cân/tiền lặp liên tiếp >= 4 lần, HOẶC (b) dòng rỗng (không có kg & tiền) lặp liên tiếp >= 2 lần
+    if (cur.n && (runLen >= 4 || (isEmptyRow && runLen >= 2))) {
       // Nếu dòng ngay trước vòng lặp là dòng rỗng (cùng tên món nhưng quantity=null & amount=null) -> bỏ dòng rỗng ma đó
-      if (result.length > 0) {
+      if (result.length > 0 && !isEmptyRow) {
         const prev = getKey(result[result.length - 1]);
         if (prev.n === cur.n && prev.q === 'null' && prev.a === 'null' && cur.q !== 'null') {
           result.pop();
@@ -1203,7 +1225,23 @@ const collapseAiHallucinationLoop = (items = []) => {
     }
     i = j;
   }
-  return result;
+
+  // Bước hậu kiểm: Nếu cùng 1 tên món đã có ít nhất 1 dòng có dữ liệu hợp lệ (có số kg hoặc thành tiền)
+  // thì loại bỏ các dòng rỗng thừa (quantity=null & amount=null) của chính món đó
+  const namesWithValidData = new Set();
+  for (const it of result) {
+    const k = getKey(it);
+    if (k.n && (k.q !== 'null' || k.a !== 'null')) {
+      namesWithValidData.add(k.n);
+    }
+  }
+  return result.filter((it) => {
+    const k = getKey(it);
+    if (k.n && k.q === 'null' && k.a === 'null' && namesWithValidData.has(k.n)) {
+      return false;
+    }
+    return true;
+  });
 };
 
 // Helper tải file từ URL thành base64 để gửi tới Gemini inlineData (đọc trực tiếp đĩa cứng nếu là file cục bộ)
@@ -1360,14 +1398,17 @@ const parseStaffSubmission = async (submissionId, options = {}) => {
 
     emitWorkspaceEvent(userId, 'STAFF_SUBMISSION_ANALYZING', { id: submissionId });
 
-    // 2. Lấy danh sách khách hàng, sản phẩm, nhà cung cấp và Từ điển AI tự học (CustomerAiAlias & ProductAiAlias) của chủ buôn
+    // 2. Lấy danh sách khách hàng ĐANG HOẠT ĐỘNG (isBadDebt: false — tuyệt đối không đưa khách nợ xấu/lưu trữ vào AI khớp nhầm!),
+    // sản phẩm, nhà cung cấp và Từ điển AI tự học (CustomerAiAlias & ProductAiAlias) của chủ buôn
     const [customers, products, suppliers, customerAiAliases, productAiAliases] = await Promise.all([
       prisma.customer.findMany({
-        where: { userId, isActive: true },
+        where: { userId, isActive: true, isBadDebt: false },
         select: {
           id: true,
           name: true,
           phone: true,
+          isActive: true,
+          isBadDebt: true,
           portalLinkCustomers: {
             select: {
               portalLink: {
@@ -1781,17 +1822,46 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
 
     let { parsed: parsedJson, wasTruncated } = parseGeminiJsonSafely(geminiResult.text);
 
-    // Nếu kết quả trả về rỗng hoàn toàn (không có tên khách lẫn không có món nào) trên ảnh/video hợp lệ -> thử gọi nhanh lại 1 lần tắt thinkingBudget
+    // Kiểm tra kết quả AI có bị lỗi rỗng, lỗi số cân bằng 0 hoặc siêu nhỏ (0 / 7.5e-10 / 4.8e-44 do bug responseSchema NUMBER của Gemini),
+    // hoặc đơn chi tiết có danh sách món nhưng mất sạch toàn bộ số kg & thành tiền -> tự động quét lại 1 lần không dùng responseSchema
+    const isTinyGlitchQty = (q) => {
+      if (q == null || q === '') return false;
+      const n = parseFloat(String(q).replace(',', '.'));
+      return Number.isFinite(n) && n >= 0 && n < 0.01;
+    };
+    const hasValidQtyOrAmt = (json) => {
+      if (Array.isArray(json?.sub_amounts) && json.sub_amounts.length > 0) return true;
+      const its = Array.isArray(json?.items) ? json.items : [];
+      return its.some((it) => {
+        const q = it?.quantity != null ? parseFloat(String(it.quantity).replace(',', '.')) : null;
+        const a = it?.amount != null ? parseFloat(String(it.amount)) : null;
+        return (q != null && Number.isFinite(q) && q >= 0.01 && q <= 5000) || (a != null && Number.isFinite(a) && a > 0);
+      });
+    };
+
+    const parsedItemsList = Array.isArray(parsedJson.items) ? parsedJson.items : [];
     const isEmptyParse =
       (!parsedJson.customer_name) &&
-      (!Array.isArray(parsedJson.items) || parsedJson.items.length === 0) &&
+      (parsedItemsList.length === 0) &&
       (!Array.isArray(parsedJson.sub_amounts) || parsedJson.sub_amounts.length === 0) &&
       (isVideo || parsedJson.is_valid_invoice !== false);
+    const hasTinyQtyGlitch = parsedItemsList.some((it) => isTinyGlitchQty(it?.quantity));
+    const isMissingAllQtyOnDetailed =
+      (isVideo || parsedJson.is_valid_invoice !== false) &&
+      parsedJson.is_quick_debt !== true &&
+      (!Array.isArray(parsedJson.sub_amounts) || parsedJson.sub_amounts.length === 0) &&
+      parsedItemsList.length > 0 &&
+      !hasValidQtyOrAmt(parsedJson);
 
-    if (isEmptyParse && retryMediaContext) {
+    if ((isEmptyParse || hasTinyQtyGlitch || isMissingAllQtyOnDetailed) && retryMediaContext) {
       try {
-        const retryThinkingBudget = isVideo ? 1024 : 512;
-        console.warn(`[AI_PARSER] Kết quả lần 1 rỗng hoàn toàn cho ${submissionId}, đang quét lại nhanh với thinkingBudget=${retryThinkingBudget}...`);
+        const retryThinkingBudget = isVideo ? 2048 : 1024;
+        const retryReason = isEmptyParse
+          ? 'rỗng hoàn toàn'
+          : hasTinyQtyGlitch
+            ? 'lỗi số cân siêu nhỏ (1e-10)'
+            : 'mất sạch số kg trên đơn chi tiết';
+        console.warn(`[AI_PARSER] Kết quả lần 1 ${retryReason} cho ${submissionId}, đang quét lại không dùng responseSchema (thinkingBudget=${retryThinkingBudget})...`);
         const retryResult = await callGeminiWithRetry({
           apiKey: process.env.GEMINI_API_KEY,
           timeoutMs: isVideo ? 60000 : 35000,
@@ -1813,7 +1883,10 @@ DANH BẠ THAM CHIẾU CỬA HÀNG:
         });
         if (retryResult?.text) {
           const retryParsed = parseGeminiJsonSafely(retryResult.text);
-          if (retryParsed.parsed.customer_name || (Array.isArray(retryParsed.parsed.items) && retryParsed.parsed.items.length > 0)) {
+          const retryImproved = isEmptyParse
+            ? Boolean(retryParsed.parsed.customer_name || (Array.isArray(retryParsed.parsed.items) && retryParsed.parsed.items.length > 0))
+            : hasValidQtyOrAmt(retryParsed.parsed);
+          if (retryImproved) {
             parsedJson = retryParsed.parsed;
             wasTruncated = retryParsed.wasTruncated;
             geminiResult = retryResult;
@@ -3179,6 +3252,39 @@ if (!matchedCustomerId) {
       }
 
       if (!matchedCustomerId) {
+        // Khớp ưu tiên khách "Bếp trung kính (zalo loantt)" nếu AI đọc được Trung kính / Tuy kh / Trung kh...
+        const isDetectedTrungKinh =
+          cleanDetected.includes('trung kinh') ||
+          cleanDetected.includes('bep trung kinh') ||
+          cleanDetected.includes('tuy kinh') ||
+          cleanDetected.includes('tung kinh') ||
+          cleanDetected.includes('truy kinh') ||
+          cleanDetected.includes('tug kinh') ||
+          cleanDetected.includes('trung kh') ||
+          cleanDetected.includes('tuy kh') ||
+          cleanDetectedNoSpace === 'trungkinh' ||
+          cleanDetectedNoSpace === 'tuykinh' ||
+          cleanDetectedNoSpace === 'tungkinh' ||
+          cleanDetectedNoSpace === 'truykinh' ||
+          cleanDetectedNoSpace === 'tuykh' ||
+          cleanDetectedNoSpace.includes('trungkinh') ||
+          cleanDetectedNoSpace.includes('beptrungkinh') ||
+          (cleanDetected.includes('trung') && cleanDetected.includes('kinh'));
+        if (isDetectedTrungKinh) {
+          const bepTkCust = customers.find((c) => {
+            const cClean = removeDiacritics(c.name.toLowerCase().trim());
+            return cClean.includes('bep trung kinh') || (cClean.includes('bep') && cClean.includes('trung') && cClean.includes('kinh'));
+          }) || customers.find((c) => {
+            const cClean = removeDiacritics(c.name.toLowerCase().trim());
+            return cClean.includes('trung kinh');
+          });
+          if (bepTkCust) {
+            matchedCustomerId = bepTkCust.id;
+          }
+        }
+      }
+
+      if (!matchedCustomerId) {
         // 1. Ưu tiên khớp CHÍNH XÁC 100% (Exact Match) trước (Tránh trường hợp "Kcc" bị nhận nhầm sang "Kcc1")
         const exactCust = customers.find((c) => {
           const cName = removeDiacritics(c.name.toLowerCase().trim());
@@ -3192,8 +3298,8 @@ if (!matchedCustomerId) {
 
       if (!matchedCustomerId) {
         // 2. Thuật toán so khớp tính điểm tổng quát (Scoring Matcher)
-        // Sắp xếp theo điểm tương đồng cao nhất, chỉ chọn khi điểm đạt ngưỡng an toàn (>= 60)
-        // và TUYỆT ĐỐI không bị mâu thuẫn danh tính. Nếu không chắc chắn -> để null, không gán bừa!
+        // Sắp xếp theo điểm tương đồng cao nhất, chỉ chọn khi điểm đạt ngưỡng an toàn (>= 60),
+        // TUYỆT ĐỐI không mâu thuẫn danh tính, và vượt trội rõ ràng so với ứng viên thứ 2 (>= 20 điểm)
         const scoredCusts = customers
           .map((c) => ({
             customer: c,
@@ -3202,7 +3308,13 @@ if (!matchedCustomerId) {
           .filter((item) => item.score >= 60 && !isCustomerNameContradictory(cleanDetected, item.customer.name))
           .sort((a, b) => b.score - a.score);
 
-              }
+        if (
+          scoredCusts.length === 1 ||
+          (scoredCusts.length >= 2 && scoredCusts[0].score >= scoredCusts[1].score + 20)
+        ) {
+          matchedCustomerId = scoredCusts[0].customer.id;
+        }
+      }
     }
 
     // Bổ trợ hành vi khách hàng (Mục 3): Chỉ chạy khi logic chuẩn chưa khớp, KHÔNG phải đơn nhập hàng và tên đọc ra KHÔNG trùng Nhà cung cấp (như MINH THUẦN)
@@ -3670,8 +3782,12 @@ if (!matchedCustomerId) {
       let qty = isVideo
         ? normalizeWeightQuantity(item.quantity)
         : (item.quantity != null ? parseFloat(String(item.quantity).replace(',', '.')) : null);
-      if (qty != null && (isNaN(qty) || qty <= 0)) {
+      // Loại bỏ số kg bất hợp lệ (NaN, Infinity, <= 0, siêu nhỏ < 0.01 như 7.5e-10 do lỗi Gemini, hoặc > 5000kg)
+      // đồng thời làm gọn nhiễu dấu phẩy động kiểu 3.5200000000000005 -> 3.52
+      if (qty != null && (!Number.isFinite(qty) || qty < 0.01 || qty > 5000)) {
         qty = null;
+      } else if (qty != null) {
+        qty = Math.round(qty * 1000) / 1000;
       }
 
       // QUY TẮC ĐẶC THÙ CHO KHÁCH CHỊ TUYẾT:
@@ -3980,6 +4096,7 @@ if (!matchedCustomerId) {
 
 module.exports = {
   isCustomerNameContradictory,
+  calculateCustomerMatchScore,
   parseStaffSubmission,
   matchProductByName,
   normalizeCustomerAliasText,

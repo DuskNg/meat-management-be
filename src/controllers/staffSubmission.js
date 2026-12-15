@@ -20,6 +20,7 @@ const {
   matchProductFromAiAliases,
 } = require('../services/aiInvoiceParser');
 const { logActivity } = require('../utils/activityLogger');
+const { autoDeductPreviousOrderIfEnabled } = require('../services/autoDeductOrderService');
 
 // Đảm bảo thư mục lưu trữ ảnh/video nhân viên nộp luôn sẵn sàng
 const uploadsStaffDir = path.join(__dirname, '../../uploads/staff_submissions');
@@ -1136,6 +1137,46 @@ const approveStaffSubmission = async (req, res, next) => {
           newTxId = supTx.id;
         }
 
+        // Tự động đồng bộ đơn giá nhập mới vào Bảng giá riêng (SupplierProductPrice) của NCC (tương tự khách hàng)
+        if (updateCustomPrice !== false && Array.isArray(itemsPayload) && itemsPayload.length > 0) {
+          const isQuickItemName = (name) => {
+            const n = (name || '').trim().toLowerCase();
+            return n === 'tiền hàng' || n.startsWith('tiền') || n === 'trả hàng nhanh' || n === 'ghi nợ nhanh';
+          };
+          const uniqueSupPrices = new Map();
+          for (const it of itemsPayload) {
+            const pId = it?.productId ? String(it.productId).trim() : '';
+            const numPrice = Number(it?.price);
+            if (!pId || !Number.isFinite(numPrice) || numPrice <= 0) continue;
+            if (isQuickItemName(it.productName || it.rawName)) continue;
+            uniqueSupPrices.set(pId, numPrice);
+          }
+          if (uniqueSupPrices.size > 0) {
+            const existingProds = await tx.product.findMany({
+              where: { id: { in: Array.from(uniqueSupPrices.keys()) } },
+              select: { id: true },
+            });
+            const validIds = new Set(existingProds.map((p) => p.id));
+            for (const [productId, price] of uniqueSupPrices.entries()) {
+              if (!validIds.has(productId)) continue;
+              await tx.supplierProductPrice.upsert({
+                where: {
+                  supplierId_productId: {
+                    supplierId: finalSupplierId,
+                    productId,
+                  },
+                },
+                update: { price },
+                create: {
+                  supplierId: finalSupplierId,
+                  productId,
+                  price,
+                },
+              });
+            }
+          }
+        }
+
         // Cập nhật StaffSubmission
         await tx.staffSubmission.update({
           where: { id },
@@ -1425,6 +1466,15 @@ const approveStaffSubmission = async (req, res, next) => {
             },
           });
           newTxId = trans.id;
+
+          // Tự động tạo phiếu trừ đúng tiền của 1 đơn gần nhất thuộc ngày trước (nếu khách bật tùy chọn gộp đơn cũ)
+          await autoDeductPreviousOrderIfEnabled(tx, {
+            userId,
+            createdBy: currentUserId,
+            customerId: finalCustomerId,
+            newTransactionId: trans.id,
+            newTransactionDate: trans.date,
+          });
         }
 
         // Tạo/Cập nhật ảnh/video hóa đơn TransactionInvoice đính kèm trực tiếp vào đơn nợ này

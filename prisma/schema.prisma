@@ -102,6 +102,7 @@ model Customer {
   roundQty1Decimal Boolean  @default(false) // Tùy chọn làm tròn số kg còn 1 chữ số thập phân khi xuất Portal (dành cho nhà hàng yêu cầu riêng)
   addExtra5Percent Boolean  @default(false) // Tùy chọn cộng thêm 5% trên (Tổng tiền hàng - Trả hàng) khi hiển thị/xuất công nợ Portal & Xuất nợ
   requireSignature Boolean  @default(false) // Tùy chọn theo dõi ký nhận đơn hàng (cảnh báo khi có đơn chưa ký nhận)
+  autoDeductPreviousOrder Boolean @default(false) // Tùy chọn tự động trừ đúng tiền của 1 đơn gần nhất thuộc ngày trước khi thêm đơn mới
   
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

@@ -545,13 +545,13 @@ const detectBehaviorAnomalies = (profile, itemsToCreate = []) => {
   itemsToCreate.forEach((item, idx) => {
     const qty = item?.quantity != null ? parseFloat(item.quantity) : null;
     const amt = item?.amount != null ? parseFloat(item.amount) : 0;
-    if (!isNaN(amt) && amt > 0) totalOrderAmount += amt;
-    if (qty != null && !isNaN(qty) && qty > 0 && item?.matchedProductId) {
+    if (Number.isFinite(amt) && amt > 0) totalOrderAmount += amt;
+    if (qty != null && Number.isFinite(qty) && qty > 0 && item?.matchedProductId) {
       detailedLineCount += 1;
     }
 
     // Kiểm tra lệch số kg bất thường (dễ gặp khi AI đọc mất/thừa dấu chấm thập phân: VD 0.7kg -> 7kg hoặc 20kg -> 2kg)
-    if (item?.matchedProductId && qty != null && !isNaN(qty) && qty > 0) {
+    if (item?.matchedProductId && qty != null && Number.isFinite(qty) && qty > 0) {
       const tp = topByProductId.get(item.matchedProductId);
       if (tp && tp.lineCount >= 3 && tp.medianQty > 0) {
         const isTooHigh = qty >= tp.medianQty * 4 && (qty - tp.medianQty) >= 3;

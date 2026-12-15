@@ -4,6 +4,7 @@ const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/err
 const { logActivity } = require('../utils/activityLogger');
 const { emitWorkspaceEvent } = require('../utils/socket');
 const { isCloudStorageConfigured, uploadToCloudStorage, deleteFromCloudStorage } = require('../utils/cloudStorage');
+const { autoDeductPreviousOrderIfEnabled } = require('../services/autoDeductOrderService');
 
 // Helper gửi socket event thông báo giao dịch / nợ khách hàng thay đổi
 const notifyCustomerUpdate = (userId, action, payload = {}) => {
@@ -244,6 +245,15 @@ const createTransaction = async (req, res, next) => {
           )
         );
       }
+
+      // Tự động tạo phiếu trừ đúng tiền của 1 đơn gần nhất thuộc ngày trước (nếu khách bật tùy chọn gộp đơn cũ)
+      await autoDeductPreviousOrderIfEnabled(tx, {
+        userId,
+        createdBy: req.user.id,
+        customerId,
+        newTransactionId: transaction.id,
+        newTransactionDate: transaction.date,
+      });
 
       // Tự động gắn các ảnh hóa đơn chưa được liên kết của khách này trong cùng ngày vào đơn nợ vừa tạo
       // (CHỈ gắn các ảnh hóa đơn đơn nợ chưa liên kết, TUYỆT ĐỐI KHÔNG gắn ảnh/video trả hàng của Payment có tag [paymentId:])

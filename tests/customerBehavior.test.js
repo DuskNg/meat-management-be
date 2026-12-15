@@ -298,6 +298,26 @@ describe('Hệ thống tự học hành vi Khách hàng bổ trợ AI (Nhóm 1)'
     expect(fixed2).toHaveLength(1);
     expect(fixed2[0].quantity).toBe(3.5);
 
+    // Trường hợp thực tế 3: AI sinh 3 dòng rỗng liên tiếp cùng tên "Tái (bò)" (quantity=null, amount=null) -> gộp còn đúng 1 dòng
+    const hallucinated3 = [
+      { name: 'Chín(vai + lạm)', quantity: null, amount: null },
+      { name: 'Tái (bò)', quantity: null, amount: null },
+      { name: 'Tái (bò)', quantity: null, amount: null },
+      { name: 'Tái (bò)', quantity: null, amount: null },
+    ];
+    const fixed3 = collapseAiHallucinationLoop(hallucinated3);
+    expect(fixed3).toHaveLength(2);
+    expect(fixed3.map((x) => x.name)).toEqual(['Chín(vai + lạm)', 'Tái (bò)']);
+
+    // Trường hợp thực tế 4: Cùng món đã có dòng hợp lệ thì bỏ dòng rỗng thừa
+    const hallucinated4 = [
+      { name: 'Tái (bò)', quantity: 3.95, amount: 967000 },
+      { name: 'Tái (bò)', quantity: null, amount: null },
+    ];
+    const fixed4 = collapseAiHallucinationLoop(hallucinated4);
+    expect(fixed4).toHaveLength(1);
+    expect(fixed4[0].quantity).toBe(3.95);
+
     // Hóa đơn thật có 2 dòng giống nhau (VD: 2 túi Lá vai cùng 5kg) -> KHÔNG được gộp mất
     const realInvoice = [
       { name: 'Lá vai', quantity: 5 },

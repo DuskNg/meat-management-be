@@ -244,10 +244,73 @@ const deleteSupplier = async (req, res, next) => {
   }
 };
 
+// Helper tự động đồng bộ đơn giá nhập mới vào bảng giá riêng SupplierProductPrice của NCC
+// (Tương tự cơ chế tự lưu CustomerProductPrice ở giao dịch khách hàng)
+const syncSupplierCustomPricesFromItems = async (db, supplierId, rawItems) => {
+  if (!supplierId || !rawItems) return;
+  let parsedItems = rawItems;
+  if (typeof parsedItems === 'string') {
+    try {
+      parsedItems = JSON.parse(parsedItems);
+    } catch {
+      return;
+    }
+  }
+  if (!Array.isArray(parsedItems) || parsedItems.length === 0) return;
+
+  const isQuickItemName = (name) => {
+    const n = (name || '').trim().toLowerCase();
+    return n === 'tiền hàng' || n.startsWith('tiền') || n === 'trả hàng nhanh' || n === 'ghi nợ nhanh';
+  };
+
+  const uniquePriceByProduct = new Map();
+  for (const item of parsedItems) {
+    const productId = item?.productId ? String(item.productId).trim() : '';
+    const numericPrice = Number(item?.price);
+    const name = item?.productName || item?.rawName || item?.name || '';
+    if (!productId || !Number.isFinite(numericPrice) || numericPrice <= 0) continue;
+    if (isQuickItemName(name)) continue;
+    uniquePriceByProduct.set(productId, numericPrice);
+  }
+
+  if (uniquePriceByProduct.size === 0) return;
+
+  // Chỉ upsert các productId thực sự tồn tại trong bảng products để tránh lỗi khóa ngoại
+  const existingProducts = await db.product.findMany({
+    where: { id: { in: Array.from(uniquePriceByProduct.keys()) } },
+    select: { id: true },
+  });
+  const validProductIds = new Set(existingProducts.map((p) => p.id));
+
+  const ops = [];
+  for (const [productId, price] of uniquePriceByProduct.entries()) {
+    if (!validProductIds.has(productId)) continue;
+    ops.push(
+      db.supplierProductPrice.upsert({
+        where: {
+          supplierId_productId: {
+            supplierId,
+            productId,
+          },
+        },
+        update: { price },
+        create: {
+          supplierId,
+          productId,
+          price,
+        },
+      })
+    );
+  }
+  if (ops.length > 0) {
+    await Promise.all(ops);
+  }
+};
+
 // 5. Ghi nhận giao dịch nhập hàng (Nợ phát sinh)
 const createSupplierTransaction = async (req, res, next) => {
   try {
-    const { supplierId, totalAmount, note, date, items, mediaUrls } = req.body;
+    const { supplierId, totalAmount, note, date, items, mediaUrls, updateCustomPrice } = req.body;
     const userId = req.effectiveUserId;
 
     if (!supplierId) {
@@ -273,16 +336,25 @@ const createSupplierTransaction = async (req, res, next) => {
     const itemsStr = items ? (typeof items === 'string' ? items : JSON.stringify(items)) : null;
     const mediaUrlsStr = mediaUrls ? (typeof mediaUrls === 'string' ? mediaUrls : JSON.stringify(mediaUrls)) : null;
 
-    const transaction = await prisma.supplierTransaction.create({
-      data: {
-        supplierId,
-        createdBy: req.user.id,
-        totalAmount: parseFloat(totalAmount),
-        note: note ? note.trim() : null,
-        date: date ? new Date(date) : new Date(),
-        items: itemsStr,
-        mediaUrls: mediaUrlsStr,
-      },
+    const transaction = await prisma.$transaction(async (tx) => {
+      const created = await tx.supplierTransaction.create({
+        data: {
+          supplierId,
+          createdBy: req.user.id,
+          totalAmount: parseFloat(totalAmount),
+          note: note ? note.trim() : null,
+          date: date ? new Date(date) : new Date(),
+          items: itemsStr,
+          mediaUrls: mediaUrlsStr,
+        },
+      });
+
+      // Tự động lưu đơn giá nhập mới vào bảng giá riêng của NCC (mặc định bật, tương tự khách hàng)
+      if (updateCustomPrice !== false && items) {
+        await syncSupplierCustomPricesFromItems(tx, supplierId, items);
+      }
+
+      return created;
     });
 
     const formatCurrency = (val) => new Intl.NumberFormat('vi-VN').format(val) + ' đ';
@@ -587,7 +659,7 @@ const getSupplierHistory = async (req, res, next) => {
 const updateSupplierTransaction = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { totalAmount, note, date, items, mediaUrls } = req.body;
+    const { totalAmount, note, date, items, mediaUrls, updateCustomPrice } = req.body;
     const userId = req.effectiveUserId;
 
     const transaction = await prisma.supplierTransaction.findFirst({
@@ -616,15 +688,24 @@ const updateSupplierTransaction = async (req, res, next) => {
     const itemsStr = items !== undefined ? (items ? (typeof items === 'string' ? items : JSON.stringify(items)) : null) : undefined;
     const mediaUrlsStr = mediaUrls !== undefined ? (mediaUrls ? (typeof mediaUrls === 'string' ? mediaUrls : JSON.stringify(mediaUrls)) : null) : undefined;
 
-    const updated = await prisma.supplierTransaction.update({
-      where: { id },
-      data: {
-        totalAmount: totalAmount !== undefined ? parseFloat(totalAmount) : undefined,
-        note: note !== undefined ? (note ? note.trim() : null) : undefined,
-        date: date !== undefined ? new Date(date) : undefined,
-        items: itemsStr,
-        mediaUrls: mediaUrlsStr,
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      const saved = await tx.supplierTransaction.update({
+        where: { id },
+        data: {
+          totalAmount: totalAmount !== undefined ? parseFloat(totalAmount) : undefined,
+          note: note !== undefined ? (note ? note.trim() : null) : undefined,
+          date: date !== undefined ? new Date(date) : undefined,
+          items: itemsStr,
+          mediaUrls: mediaUrlsStr,
+        },
+      });
+
+      // Tự động lưu đơn giá nhập mới vào bảng giá riêng của NCC khi người dùng sửa đơn chi tiết
+      if (updateCustomPrice !== false && items !== undefined && items) {
+        await syncSupplierCustomPricesFromItems(tx, transaction.supplierId, items);
+      }
+
+      return saved;
     });
 
     const formatCurrency = (val) => new Intl.NumberFormat('vi-VN').format(val) + 'đ';
