@@ -77,5 +77,19 @@ describe('Lá Chắn Chống Nhiễm Độc Từ Điển AI (Alias Poison Guard)
     const scoreToanNga = calculateCustomerMatchScore('Chị tuyết toan nga thái dũng', 'Chị tuyết(toan nga thái dũng)');
     expect(scoreToanNga).toBeGreaterThanOrEqual(100);
   });
+
+  it('7. Chặn alias nhiễm độc lệch số nhà / tên chính ngoài ngoặc (VD: "794 láng hạ" -> "Bà bé", "Chị Tuyết" -> "Bà bé")', () => {
+    const custs = [
+      { id: 'ba_be', name: 'Bà bé', isActive: true, isBadDebt: false },
+      { id: 'c_794', name: 'the industree(794 đl)', isActive: true, isBadDebt: false },
+      { id: 'c_tuyet', name: 'Chị tuyết(toan nga thái dũng)', isActive: true, isBadDebt: false },
+    ];
+    // "794 láng hạ" -> "Bà bé" PHẢI bị chặn vì số "794" thuộc "the industree(794 đl)"
+    expect(isPoisonedCustomerAlias('794 láng hạ', 'ba_be', custs, [])).toBe(true);
+    // "794 láng hạ" -> đúng "the industree(794 đl)" vẫn hợp lệ
+    expect(isPoisonedCustomerAlias('794 láng hạ', 'c_794', custs, [])).toBe(false);
+    // "Chị Tuyết" -> "Bà bé" PHẢI bị chặn vì trùng tên chính ngoài ngoặc của "Chị tuyết(toan nga thái dũng)"
+    expect(isPoisonedCustomerAlias('Chị Tuyết', 'ba_be', custs, [])).toBe(true);
+  });
 });
 

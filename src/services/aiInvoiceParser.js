@@ -325,13 +325,38 @@ const isPoisonedCustomerAlias = (rawAlias, targetCustomerId, customers = [], sup
   });
   if (conflictSupplier) return true;
 
-  // Trùng 100% tên của một khách hàng đang hoạt động KHÁC -> cấm tuyệt đối (dù tên có dấu ngoặc đơn/dấu cách)
+  // Trùng 100% tên (hoặc tên chính ngoài ngoặc đơn) của một khách hàng đang hoạt động KHÁC -> cấm tuyệt đối
   const conflictOther = (customers || []).find((c) => {
-    if (c.id === targetCustomerId || c.isActive === false) return false;
+    if (c.id === targetCustomerId || c.isActive === false || c.isBadDebt === true) return false;
     const cNorm = normalizeCustomerAliasText(c.name);
-    return cNorm && (cNorm.normalizedAlias === norm.normalizedAlias || cNorm.compactAlias === norm.compactAlias);
+    if (cNorm && (cNorm.normalizedAlias === norm.normalizedAlias || cNorm.compactAlias === norm.compactAlias)) {
+      return true;
+    }
+    const stripped = String(c.name || '').replace(/\([^)]*\)/g, ' ').trim();
+    const mainNorm = stripped && stripped !== c.name ? normalizeCustomerAliasText(stripped) : null;
+    return Boolean(mainNorm && (mainNorm.normalizedAlias === norm.normalizedAlias || mainNorm.compactAlias === norm.compactAlias));
   });
-  return Boolean(conflictOther);
+  if (conflictOther) return true;
+
+  // Chặn alias chứa số nhà / mã cơ sở (VD: "794", "52", "47", "268") không có trong tên khách đích
+  // nhưng lại thuộc tên một khách hàng đang hoạt động KHÁC (VD: "794 láng hạ" -> "Bà bé" bị chặn vì "794" thuộc "the industree(794 đl)")
+  const aliasNums = norm.normalizedAlias.match(/\b\d{2,4}\b/g) || [];
+  if (aliasNums.length > 0 && targetCust) {
+    const targetNormText = normalizeCustomerAliasText(targetCust.name)?.normalizedAlias || '';
+    for (const numToken of aliasNums) {
+      const numRe = new RegExp(`\\b${numToken}\\b`);
+      if (!numRe.test(targetNormText)) {
+        const ownerOther = (customers || []).find((c) => {
+          if (c.id === targetCustomerId || c.isActive === false || c.isBadDebt === true) return false;
+          const cNormText = normalizeCustomerAliasText(c.name)?.normalizedAlias || '';
+          return numRe.test(cNormText);
+        });
+        if (ownerOther) return true;
+      }
+    }
+  }
+
+  return false;
 };
 
 /**
