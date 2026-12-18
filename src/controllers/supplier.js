@@ -5,6 +5,7 @@ const prisma = require('../utils/db');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
 const { logActivity } = require('../utils/activityLogger');
 const { isCloudStorageConfigured, uploadToCloudStorage } = require('../utils/cloudStorage');
+const { parseSupplierTxItems } = require('../utils/supplierItems');
 const {
   CONFIRMED_VALID_TAG,
   computeWorkspaceSupplierProfiles,
@@ -1546,18 +1547,7 @@ const getDailySupplierImports = async (req, res, next) => {
     ]);
 
     const formattedTxs = supTxs.map((t) => {
-      let parsedItems = [];
-      if (t.items) {
-        try {
-          const rawParsed = JSON.parse(t.items);
-          if (Array.isArray(rawParsed)) {
-            parsedItems = rawParsed.map((it) => ({
-              ...it,
-              productName: it?.productName || it?.rawName || it?.product?.name || it?.name || 'Thịt',
-            }));
-          }
-        } catch {}
-      }
+      const parsedItems = parseSupplierTxItems(t.items);
       return {
         id: t.id,
         supplierId: t.supplierId,

@@ -11,6 +11,7 @@ const { logActivity } = require('../utils/activityLogger');
 const { syncGroupCustomPricesToNewCustomers } = require('../services/groupPriceSyncService');
 const { getEligibleDaysForEmployee, calculateCarryOver, ensureSalaryPortalCodes } = require('./employee');
 const { uploadToCloudStorage, isCloudStorageConfigured } = require('../utils/cloudStorage');
+const { parseSupplierTxItems } = require('../utils/supplierItems');
 const { auditCustomerMonthlyPrices } = require('../services/monthlyPriceAuditService');
 
 // Thư mục lưu trữ ảnh hóa đơn cục bộ
@@ -781,7 +782,15 @@ const getPublicPortalData = async (req, res, next) => {
             id: t.id,
             date: t.date,
             totalAmount: Number(t.totalAmount),
-            note: t.note
+            note: t.note,
+            // Chi tiết món (tên thịt, kg, đơn giá) để Portal NCC hiển thị giống Portal khách; đơn nhập nhanh không có món → []
+            items: parseSupplierTxItems(t.items).map((it) => ({
+              productName: it.productName,
+              quantity: it.quantity != null ? Number(it.quantity) : null,
+              price: it.price != null ? Number(it.price) : null,
+              unit: it.unit || 'kg',
+              amount: it.amount != null ? Number(it.amount) : null,
+            }))
           })),
           payments: payments.map(p => ({
             id: p.id,
