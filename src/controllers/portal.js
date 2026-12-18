@@ -747,15 +747,14 @@ const getPublicPortalData = async (req, res, next) => {
           where: { supplierId: supp.id },
           _sum: { amount: true }
         }),
+        // Lấy toàn bộ lịch sử đơn nhập & thanh toán của NCC (giống Portal khách) để phân bổ FIFO xuyên tháng khớp tuyệt đối công nợ thực tế
         prisma.supplierTransaction.findMany({
           where: { supplierId: supp.id },
-          orderBy: { date: 'desc' },
-          take: 50
+          orderBy: { date: 'desc' }
         }),
         prisma.supplierPayment.findMany({
           where: { supplierId: supp.id },
-          orderBy: { paidAt: 'desc' },
-          take: 30
+          orderBy: { paidAt: 'desc' }
         })
       ]);
 

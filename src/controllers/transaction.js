@@ -1633,12 +1633,52 @@ const getUnsignedDebts = async (req, res, next) => {
       take: 100,
       include: {
         customer: { select: { id: true, name: true, phone: true } },
+        invoices: {
+          select: {
+            id: true,
+            imageUrl: true,
+            date: true,
+            note: true,
+            hasSignature: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        },
       },
     });
 
-    const items = rawUnsigned
-      .filter((tx) => !/\[Đã ký nhận\]/i.test(tx.note || ''))
-      .map((tx) => ({
+    const filteredUnsigned = rawUnsigned.filter((tx) => !/\[Đã ký nhận\]/i.test(tx.note || ''));
+
+    // Dự phòng lấy fileUrl từ StaffSubmission nếu đơn nào chưa có bản ghi TransactionInvoice đính kèm
+    const missingImgTxIds = filteredUnsigned
+      .filter((tx) => !Array.isArray(tx.invoices) || tx.invoices.length === 0)
+      .map((tx) => tx.id);
+    const fallbackSubMap = new Map();
+    if (missingImgTxIds.length > 0) {
+      const fallbackSubs = await prisma.staffSubmission.findMany({
+        where: {
+          transactionId: { in: missingImgTxIds },
+          fileUrl: { not: null },
+        },
+        select: { id: true, transactionId: true, fileUrl: true, date: true, hasSignature: true },
+        orderBy: { createdAt: 'desc' },
+      });
+      for (const sub of fallbackSubs) {
+        if (!sub.transactionId || !sub.fileUrl) continue;
+        if (!fallbackSubMap.has(sub.transactionId)) fallbackSubMap.set(sub.transactionId, []);
+        fallbackSubMap.get(sub.transactionId).push({
+          id: `sub-${sub.id}`,
+          imageUrl: sub.fileUrl,
+          date: sub.date,
+          note: 'Ảnh đơn nhân viên nộp',
+          hasSignature: sub.hasSignature ?? null,
+        });
+      }
+    }
+
+    const items = filteredUnsigned.map((tx) => {
+      const directInvoices = (tx.invoices || []).filter((inv) => Boolean(inv?.imageUrl));
+      const mergedInvoices = directInvoices.length > 0 ? directInvoices : (fallbackSubMap.get(tx.id) || []);
+      return {
         id: tx.id,
         customerId: tx.customerId,
         customerName: tx.customer?.name || 'Nhà hàng',
@@ -1646,7 +1686,9 @@ const getUnsignedDebts = async (req, res, next) => {
         date: tx.date,
         totalAmount: Math.round(Number(tx.totalAmount || 0)),
         note: tx.note || '',
-      }));
+        invoices: mergedInvoices,
+      };
+    });
 
     const totalAmount = items.reduce((sum, it) => sum + it.totalAmount, 0);
 
