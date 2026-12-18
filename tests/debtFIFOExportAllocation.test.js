@@ -6,6 +6,7 @@ import {
   toDateKey,
   isReturnPayment,
 } from '../../meat-management-fe/src/utils/debtAllocationHelper.js';
+import { buildInvoiceRows } from '../../meat-management-fe/src/utils/portalInvoiceCanvas.js';
 
 describe('Luồng Nghiệp Vụ: Đồng Bộ Phân Bổ Nợ FIFO Cho Module Xuất File & Ảnh Công Nợ', () => {
   it('1. Trả nợ dồn: Tiền trả ở tháng mới được cấn trừ dồn về các ngày/tháng cũ còn thiếu, KHÔNG trừ lẹm vào tháng mới', () => {
@@ -207,5 +208,40 @@ describe('Luồng Nghiệp Vụ: Đồng Bộ Phân Bổ Nợ FIFO Cho Module Xu
     expect(exportResult.paymentBreakdown[0].displayDate).toBe('31/10');
     expect(exportResult.paymentBreakdown[1].amount).toBe(26407000);
     expect(exportResult.paymentBreakdown[1].displayDate).toBe('31/10');
+  });
+
+  it('5. Thu nợ gộp nhóm [Gia hưng] chia tỷ lệ 2 quán (13.784.192 + 16.215.808 = 30tr) -> gom gọn 1 dòng 18/12/2026, không gắn nhãn giả 2 ngày', () => {
+    // Arrange: Mô phỏng đúng dữ liệu thật chuỗi Gia Hưng (cs1 + cs2) lọc 01/10 - 31/12/2026
+    const transactions = [
+      { id: 't_oct_01', date: '2026-10-01T08:00:00.000Z', totalAmount: 20000000, items: [{ product: { name: 'Tái (bò)' }, quantity: 80, price: 250000, amount: 20000000 }] },
+      { id: 't_oct_21', date: '2026-10-21T08:00:00.000Z', totalAmount: 20000000, items: [{ product: { name: 'Bắp bò' }, quantity: 80, price: 250000, amount: 20000000 }] },
+      { id: 't_dec_18', date: '2026-12-18T08:00:00.000Z', totalAmount: 10614500, items: [{ product: { name: 'Tiền hàng' }, quantity: 1, price: 10614500, amount: 10614500 }] },
+    ];
+    const payments = [
+      {
+        id: 'p_gh_cs1',
+        paidAt: '2026-12-17T17:00:00.000Z', // 00:00 ngày 18/12/2026 giờ VN
+        amount: 13784192,
+        note: 'Thu nợ gộp nhóm [Gia hưng] - Tổng tiền đợt này 30.000.000 đ ngày 18/12/2026',
+      },
+      {
+        id: 'p_gh_cs2',
+        paidAt: '2026-12-17T17:00:00.000Z',
+        amount: 16215808,
+        note: 'Thu nợ gộp nhóm [Gia hưng] - Tổng tiền đợt này 30.000.000 đ ngày 18/12/2026',
+      },
+    ];
+
+    // Act
+    const result = buildInvoiceRows(transactions, payments, '01/10/2026', '31/12/2026');
+
+    // Assert
+    expect(result.totals.totalMeat).toBe(50614500);
+    expect(result.totals.totalPaid).toBe(30000000);
+    expect(result.totals.finalDebt).toBe(20614500);
+    expect(result.totals.paidDetails).toHaveLength(1);
+    expect(result.totals.paidDetails[0].amount).toBe(30000000);
+    expect(result.totals.paidDetails[0].label).toBe('18/12/2026');
+    expect(result.totals.paidDetails[0].subItems).toEqual([]);
   });
 });
