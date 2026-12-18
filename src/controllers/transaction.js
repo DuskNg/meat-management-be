@@ -222,27 +222,44 @@ const createTransaction = async (req, res, next) => {
             uniquePriceByProduct.set(item.productId, item);
           }
         }
+        const targetProductIds = Array.from(uniquePriceByProduct.keys());
+        const existingCustomPrices = targetProductIds.length > 0
+          ? await tx.customerProductPrice.findMany({
+              where: { customerId, productId: { in: targetProductIds } },
+              select: { productId: true, price: true },
+            })
+          : [];
+        const existingCppMap = new Map(existingCustomPrices.map((cp) => [cp.productId, Number(cp.price)]));
+
         await Promise.all(
-          Array.from(uniquePriceByProduct.values()).map((item) =>
-            tx.customerProductPrice.upsert({
-              where: {
-                customerId_productId: {
+          Array.from(uniquePriceByProduct.values())
+            .filter((item) => {
+              // Nếu món này ĐÃ có giá riêng bằng đúng đơn giá đang lưu -> giữ nguyên bản ghi cũ (không ghi đè changeReason/updatedAt)
+              if (existingCppMap.has(item.productId)) {
+                return Math.abs(existingCppMap.get(item.productId) - Number(item.price)) > 0.01;
+              }
+              return true;
+            })
+            .map((item) =>
+              tx.customerProductPrice.upsert({
+                where: {
+                  customerId_productId: {
+                    customerId,
+                    productId: item.productId,
+                  },
+                },
+                update: {
+                  price: item.price,
+                  ...(priceChangeReason !== undefined ? { changeReason: priceChangeReason?.trim() || null } : {}),
+                },
+                create: {
                   customerId,
                   productId: item.productId,
+                  price: item.price,
+                  changeReason: priceChangeReason?.trim() || null,
                 },
-              },
-              update: {
-                price: item.price,
-                ...(priceChangeReason !== undefined ? { changeReason: priceChangeReason?.trim() || null } : {}),
-              },
-              create: {
-                customerId,
-                productId: item.productId,
-                price: item.price,
-                changeReason: priceChangeReason?.trim() || null,
-              },
-            })
-          )
+              })
+            )
         );
       }
 
@@ -708,17 +725,48 @@ const updateTransaction = async (req, res, next) => {
         }
       }
 
-      // Cập nhật hoặc lưu mới đơn giá bán thực tế của loại thịt cho khách hàng này (kèm lý do đổi giá nếu có, nếu updateCustomPrice === false thì chỉ áp dụng cho đơn nợ này)
-      // Tuyệt đối KHÔNG lưu "Tiền hàng" / "Trả hàng nhanh" vào bảng giá riêng CustomerProductPrice
+      // Cập nhật hoặc lưu mới đơn giá bán thực tế CHỈ cho các món thực sự bị sửa đơn giá (hoặc món thêm mới)
+      // Bảo toàn tuyệt đối giá riêng và lý do đổi giá của các món không đụng tới trong đơn hàng
       if (updateCustomPrice !== false) {
         const isQuickItemName = (name) => {
           const n = (name || '').trim().toLowerCase();
           return n === 'tiền hàng' || n.startsWith('tiền') || n === 'trả hàng nhanh' || n === 'ghi nợ nhanh';
         };
         const customerId = existingTransaction.customerId;
-        for (const item of formattedItems) {
+        const oldTxPriceByProduct = new Map();
+        for (const oldIt of existingTransaction.items || []) {
+          if (oldIt.productId) {
+            oldTxPriceByProduct.set(oldIt.productId, Number(oldIt.price));
+          }
+        }
+
+        const nonQuickItems = formattedItems.filter((item) => {
           const matchedProd = productMap.get(item.productId);
-          if (isQuickItemName(matchedProd?.name)) continue;
+          return !isQuickItemName(matchedProd?.name);
+        });
+        const nonQuickProductIds = [...new Set(nonQuickItems.map((it) => it.productId).filter(Boolean))];
+        const existingCustomPrices = nonQuickProductIds.length > 0
+          ? await tx.customerProductPrice.findMany({
+              where: { customerId, productId: { in: nonQuickProductIds } },
+              select: { productId: true, price: true },
+            })
+          : [];
+        const existingCppMap = new Map(existingCustomPrices.map((cp) => [cp.productId, Number(cp.price)]));
+
+        for (const item of nonQuickItems) {
+          const matchedProd = productMap.get(item.productId);
+          const wasEditedOnTx =
+            !oldTxPriceByProduct.has(item.productId) ||
+            Math.abs(Number(item.price) - Number(oldTxPriceByProduct.get(item.productId))) > 0.01;
+          const hasExistingCpp = existingCppMap.has(item.productId);
+
+          // Món không bị sửa giá trên đơn này -> tuyệt đối không ghi đè giá riêng hoặc lý do đổi giá cũ
+          if (!wasEditedOnTx) continue;
+          // Nếu đã có giá riêng bằng đúng giá mới -> không ghi đè changeReason/updatedAt
+          if (hasExistingCpp && Math.abs(existingCppMap.get(item.productId) - Number(item.price)) <= 0.01) continue;
+          // Nếu chưa có giá riêng và giá vẫn bằng giá chung mặc định -> không cần tạo mới thừa nếu không có lý do
+          if (!hasExistingCpp && Math.abs(Number(item.price) - Number(matchedProd?.defaultPrice || 0)) <= 0.01) continue;
+
           await tx.customerProductPrice.upsert({
             where: {
               customerId_productId: {
