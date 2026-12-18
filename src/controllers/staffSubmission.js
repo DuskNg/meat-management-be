@@ -13,12 +13,15 @@ const {
 const { emitWorkspaceEvent } = require('../utils/socket');
 const {
   parseStaffSubmission,
+  markSubmissionQueued,
+  unmarkSubmissionQueued,
   learnCustomerAiAlias,
   matchCustomerFromAiAliases,
   learnProductAiAlias,
   learnProductAiAliasesBatch,
   matchProductFromAiAliases,
 } = require('../services/aiInvoiceParser');
+const { isFlexBackgroundEnabled } = require('../utils/aiInvoicePromptHelper');
 const { logActivity } = require('../utils/activityLogger');
 const { autoDeductPreviousOrderIfEnabled } = require('../services/autoDeductOrderService');
 
@@ -134,10 +137,15 @@ const verifyLinkPin = async (req, res, next) => {
 /**
  * Nhân viên gửi hàng loạt ảnh hóa đơn / video (Tối ưu siêu tốc: lưu trữ cục bộ tức thì -> phản hồi nhân viên ngay -> upload Cloudflare R2 & AI chạy ngầm)
  */
-// Hàng đợi điều phối phân tích AI ngầm (Giới hạn tối đa 2 luồng đồng thời để chống tràn RAM OOM trên Render và tránh Gemini Rate Limit khi nhân viên gửi 50-100 ảnh/video cùng lúc)
+// Hàng đợi điều phối phân tích AI ngầm:
+// - Mặc định 4 luồng chờ kết quả song song (để gói Flex không bị dồn ứ buổi sáng),
+//   trong khi khâu tải/nén Buffer media bên trong aiInvoiceParser vẫn khóa cứng tối đa 2 luồng để chống tràn RAM 384MB trên Render
 const aiParseQueue = [];
 let activeAiParseCount = 0;
-const MAX_CONCURRENT_AI_PARSE = 2;
+const parsedMaxConcurrentAiParse = Number(process.env.MAX_CONCURRENT_AI_PARSE);
+const MAX_CONCURRENT_AI_PARSE = Number.isFinite(parsedMaxConcurrentAiParse) && parsedMaxConcurrentAiParse >= 1
+  ? Math.floor(parsedMaxConcurrentAiParse)
+  : 4;
 
 const processAiParseQueue = () => {
   while (activeAiParseCount < MAX_CONCURRENT_AI_PARSE && aiParseQueue.length > 0) {
@@ -145,11 +153,17 @@ const processAiParseQueue = () => {
     if (!nextSubmissionId) continue;
     activeAiParseCount += 1;
 
-    parseStaffSubmission(nextSubmissionId)
+    // Luồng tự động chạy ngầm khi nhân viên mới gửi -> ưu tiên gói Flex (-50% cước), tự lùi về Standard nếu Google bận
+    const useFlex = isFlexBackgroundEnabled();
+    parseStaffSubmission(nextSubmissionId, {
+      serviceTier: useFlex ? 'flex' : 'standard',
+      allowFlexFallbackToStandard: true,
+    })
       .catch((err) => {
         console.error(`[BACKGROUND_AI_ERROR] Lỗi phân tích submission ${nextSubmissionId}:`, err.message || err);
       })
       .finally(() => {
+        unmarkSubmissionQueued(nextSubmissionId);
         activeAiParseCount = Math.max(0, activeAiParseCount - 1);
         processAiParseQueue();
       });
@@ -159,6 +173,7 @@ const processAiParseQueue = () => {
 const enqueueAiParse = (submissionId) => {
   if (!submissionId) return;
   if (!aiParseQueue.includes(submissionId)) {
+    markSubmissionQueued(submissionId);
     aiParseQueue.push(submissionId);
   }
   processAiParseQueue();
@@ -2076,8 +2091,8 @@ const reparseStaffSubmission = async (req, res, next) => {
       ? Boolean(req.body.forceAi)
       : !(hasCachedRawAi && Boolean(submission.aiError));
 
-    // Gọi hàm phân tích AI
-    parseStaffSubmission(id, { forceAi: shouldForceAi })
+    // Chủ buôn chủ động bấm "Quét lại AI" -> luôn dùng gói Standard để trả kết quả tức thì sau vài giây
+    parseStaffSubmission(id, { forceAi: shouldForceAi, serviceTier: 'standard' })
       .then((updated) => {
         emitWorkspaceEvent(userId, 'STAFF_SUBMISSION_READY', updated);
       })
@@ -2134,7 +2149,7 @@ const batchReparseErrorSubmissions = async (req, res, next) => {
     for (const sub of errorSubs) {
       emitWorkspaceEvent(userId, 'STAFF_SUBMISSION_ANALYZING', { id: sub.id });
       const hasCachedRaw = Boolean(sub.rawAiResponse && sub.rawAiResponse.trim().length > 0);
-      parseStaffSubmission(sub.id, { forceAi: !hasCachedRaw })
+      parseStaffSubmission(sub.id, { forceAi: !hasCachedRaw, serviceTier: 'standard' })
         .then((updated) => {
           emitWorkspaceEvent(userId, 'STAFF_SUBMISSION_READY', updated);
         })

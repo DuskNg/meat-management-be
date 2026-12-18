@@ -3,7 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const prisma = require('../utils/db');
 const { uploadToCloudStorage } = require('../utils/cloudStorage');
-const { parseStaffSubmission } = require('../services/aiInvoiceParser');
+const { parseStaffSubmission, isSubmissionInFlight } = require('../services/aiInvoiceParser');
+const { isFlexBackgroundEnabled } = require('../utils/aiInvoicePromptHelper');
 
 let isRecovering = false;
 
@@ -16,19 +17,24 @@ const recoverStuckSubmissions = async () => {
 
   try {
     const now = new Date();
-    // 1. Phục hồi các bản ghi bị kẹt ở trạng thái ANALYZING quá 3 phút hoặc PENDING quá 2 phút (do server restart mất hàng đợi RAM)
-    const threeMinutesAgo = new Date(now.getTime() - 3 * 60 * 1000);
-    const twoMinutesAgo = new Date(now.getTime() - 2 * 60 * 1000);
+    const useFlex = isFlexBackgroundEnabled();
+    // 1. Phục hồi các bản ghi bị kẹt (do server restart mất hàng đợi RAM):
+    //    Khi bật gói Flex chạy ngầm (chờ tối đa 4-5 phút + fallback), nâng ngưỡng kẹt lên 10 phút (ANALYZING) / 5 phút (PENDING)
+    //    đồng thời kiểm tra bộ khóa isSubmissionInFlight để tuyệt đối không gọi trùng đơn đang chờ Google trả về
+    const analyzingThresholdMs = (useFlex ? 10 : 3) * 60 * 1000;
+    const pendingThresholdMs = (useFlex ? 5 : 2) * 60 * 1000;
+    const analyzingCutoff = new Date(now.getTime() - analyzingThresholdMs);
+    const pendingCutoff = new Date(now.getTime() - pendingThresholdMs);
     const stuckSubmissions = await prisma.staffSubmission.findMany({
       where: {
         OR: [
           {
             status: 'ANALYZING',
-            updatedAt: { lt: threeMinutesAgo },
+            updatedAt: { lt: analyzingCutoff },
           },
           {
             status: 'PENDING',
-            updatedAt: { lt: twoMinutesAgo },
+            updatedAt: { lt: pendingCutoff },
             NOT: { fileUrl: { startsWith: '/uploads/' } },
           },
         ],
@@ -38,9 +44,13 @@ const recoverStuckSubmissions = async () => {
     });
 
     for (const sub of stuckSubmissions) {
+      if (isSubmissionInFlight(sub.id)) continue;
       console.log(`[AUTO_RECOVERY] Đang phục hồi quét AI cho submission bị kẹt (${sub.status}): ${sub.id}`);
       try {
-        await parseStaffSubmission(sub.id);
+        await parseStaffSubmission(sub.id, {
+          serviceTier: useFlex ? 'flex' : 'standard',
+          allowFlexFallbackToStandard: true,
+        });
       } catch (err) {
         console.error(`[AUTO_RECOVERY] Lỗi khi phục hồi submission ${sub.id}:`, err.message);
       }
@@ -74,9 +84,12 @@ const recoverStuckSubmissions = async () => {
               data: { fileUrl: uploadRes.secure_url },
             });
 
-            // Nếu đang PENDING hoặc ANALYZING, tiến hành quét AI
-            if (sub.status === 'PENDING' || sub.status === 'ANALYZING') {
-              parseStaffSubmission(sub.id).catch((pErr) => {
+            // Nếu đang PENDING hoặc ANALYZING và chưa có luồng chạy -> tiến hành quét AI
+            if ((sub.status === 'PENDING' || sub.status === 'ANALYZING') && !isSubmissionInFlight(sub.id)) {
+              parseStaffSubmission(sub.id, {
+                serviceTier: useFlex ? 'flex' : 'standard',
+                allowFlexFallbackToStandard: true,
+              }).catch((pErr) => {
                 console.error(`[AUTO_RECOVERY] Lỗi quét AI sau khi upload Cloudflare R2 ${sub.id}:`, pErr.message);
               });
             }
