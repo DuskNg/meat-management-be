@@ -34,12 +34,28 @@ const formatVietnamDate = (dateInput) => {
 };
 
 /**
+ * Kiểm tra xem ghi chú phiếu thu có phải là phiếu thanh toán tay nhắm đích danh ngày dateStr (DD/MM/YYYY) hay không
+ * (ví dụ: "Thanh toán nợ ngày 17/12/2026", "Thanh toán nợ ngày 16/12/2026, 17/12/2026").
+ * Không tính các phiếu tự động trừ (đã kiểm tra riêng bằng tag) và không nhầm với phiếu trả hàng.
+ */
+const isManualPaymentForDate = (note, dateStr) => {
+  if (!note || !dateStr) return false;
+  const text = String(note);
+  if (text.includes('[autoDeductDate:') || text.includes('[autoDeductTxId:')) return false;
+  if (!text.includes(dateStr)) return false;
+  return /(?:thanh\s*toán|trả\s*nợ|tra\s*no|thu\s*nợ|thu\s*tiền)/i.test(text);
+};
+
+/**
  * Nếu khách hàng bật tùy chọn autoDeductPreviousOrder:
  * - Tìm NGÀY gần nhất trước ngày của đơn mới (date < đầu ngày đơn mới theo giờ VN) có phát sinh đơn nợ
  * - Lấy TOÀN BỘ các đơn nợ trong chính ngày gần nhất trước đó (ví dụ ngày 16/12 có 2 đơn -> cộng tổng cả 2 đơn)
- * - Chống trừ trùng: bỏ qua nếu ngày đó đã được tự động trừ ([autoDeductDate:DD/MM/YYYY]),
- *   và loại trừ mọi đơn lẻ đã từng bị trừ theo tag cũ ([autoDeductTxId:<id>])
- * - Tạo 1 bản ghi Payment bằng đúng tổng tiền các đơn chưa trừ của ngày đó (giữ nguyên toàn bộ lịch sử đơn cũ)
+ * - Chống trừ trùng & chống âm sang ngày mới bằng 3 lớp bảo vệ:
+ *   (1) Bỏ qua nếu ngày đó đã từng tự động trừ ([autoDeductDate:DD/MM/YYYY]) hoặc đơn đã có tag cũ ([autoDeductTxId:<id>])
+ *   (2) Kiểm tra tổng công nợ thực tế của CÁC NGÀY TRƯỚC ĐÓ (manualDebt + Σ đơn ngày trước − Σ thanh toán hiện có):
+ *       nếu nợ cũ <= 0 (đã thanh toán hết) thì dừng ngay; số tiền trừ tuyệt đối không vượt quá nợ cũ thực tế
+ *   (3) Trừ bớt các phiếu thanh toán tay nhắm đích danh ngày trước đó (ví dụ "Thanh toán nợ ngày 17/12/2026")
+ *       để không bao giờ thu trùng 2 lần dù khách vẫn còn nợ từ tháng trước
  *
  * @param {object} tx - Prisma transaction client
  * @param {object} params
@@ -58,7 +74,7 @@ const autoDeductPreviousOrderIfEnabled = async (
 
   const customer = await tx.customer.findUnique({
     where: { id: customerId },
-    select: { id: true, name: true, autoDeductPreviousOrder: true },
+    select: { id: true, name: true, autoDeductPreviousOrder: true, manualDebt: true },
   });
 
   if (!customer || !customer.autoDeductPreviousOrder) {
@@ -147,20 +163,72 @@ const autoDeductPreviousOrderIfEnabled = async (
     return null;
   }
 
-  const deductAmount = Math.round(
+  const rawPrevDayAmount = Math.round(
     unDeductedOrders.reduce((sum, o) => {
       const val = Number(o.totalAmount);
       return sum + (Number.isFinite(val) && val > 0 ? val : 0);
     }, 0) * 100
   ) / 100;
 
+  if (!Number.isFinite(rawPrevDayAmount) || rawPrevDayAmount <= 0) {
+    return null;
+  }
+
+  // 5. LỚP BẢO VỆ NỢ CŨ THỰC TẾ: tuyệt đối không trừ vượt quá tổng nợ thực tế của các ngày trước hôm nay
+  //    (chống trường hợp chủ đã bấm thu tiền tay trước đó khiến phiếu tự trừ ăn lẹm vào đơn hôm nay gây âm nợ)
+  const [priorTxAgg, allPayAgg, manualDayPayments] = await Promise.all([
+    tx.transaction.aggregate({
+      where: {
+        userId,
+        customerId,
+        id: { not: newTransactionId },
+        date: { lt: startOfTxDayUtc },
+      },
+      _sum: { totalAmount: true },
+    }),
+    tx.payment.aggregate({
+      where: { customerId },
+      _sum: { amount: true },
+    }),
+    tx.payment.findMany({
+      where: {
+        customerId,
+        note: { contains: prevDateStr },
+      },
+      select: { amount: true, note: true },
+    }),
+  ]);
+
+  const manualDebtNum = Number(customer.manualDebt) || 0;
+  const priorTxTotal = Number(priorTxAgg?._sum?.totalAmount) || 0;
+  const existingPayTotal = Number(allPayAgg?._sum?.amount) || 0;
+  const priorDaysOutstandingDebt = Math.round((manualDebtNum + priorTxTotal - existingPayTotal) * 100) / 100;
+
+  if (!Number.isFinite(priorDaysOutstandingDebt) || priorDaysOutstandingDebt <= 0) {
+    return null;
+  }
+
+  // 6. LỚP BẢO VỆ PHIẾU THU TAY ĐÍCH DANH NGÀY: loại trừ khoản đã bấm "Thanh toán nợ ngày DD/MM/YYYY"
+  //    (ngay cả khi khách vẫn còn nợ cũ của các tháng trước)
+  const manualPaidForPrevDay = (manualDayPayments || []).reduce((sum, p) => {
+    if (!isManualPaymentForDate(p.note, prevDateStr)) return sum;
+    const amt = Number(p.amount);
+    return sum + (Number.isFinite(amt) && amt > 0 ? amt : 0);
+  }, 0);
+
+  const remainingPrevDayAmount = Math.round(Math.max(0, rawPrevDayAmount - manualPaidForPrevDay) * 100) / 100;
+  const deductAmount = Math.round(Math.min(remainingPrevDayAmount, priorDaysOutstandingDebt) * 100) / 100;
+
   if (!Number.isFinite(deductAmount) || deductAmount <= 0) {
     return null;
   }
 
-  const noteText = unDeductedOrders.length > 1
-    ? `Tự động trừ ${unDeductedOrders.length} đơn cũ ngày ${prevDateStr} (gộp vào đơn mới) ${dayDedupTag}`
-    : `Tự động trừ đơn cũ ngày ${prevDateStr} (gộp vào đơn mới) ${dayDedupTag} [autoDeductTxId:${unDeductedOrders[0].id}]`;
+  const isPartialDeduction = deductAmount < rawPrevDayAmount;
+  const noteText = isPartialDeduction
+    ? `Tự động trừ phần nợ còn lại ngày ${prevDateStr} (gộp vào đơn mới) ${dayDedupTag}`
+    : unDeductedOrders.length > 1
+      ? `Tự động trừ ${unDeductedOrders.length} đơn cũ ngày ${prevDateStr} (gộp vào đơn mới) ${dayDedupTag}`
+      : `Tự động trừ đơn cũ ngày ${prevDateStr} (gộp vào đơn mới) ${dayDedupTag} [autoDeductTxId:${unDeductedOrders[0].id}]`;
 
   const payment = await tx.payment.create({
     data: {
@@ -183,4 +251,5 @@ module.exports = {
   autoDeductPreviousOrderIfEnabled,
   getVietnamStartOfDayUtc,
   formatVietnamDate,
+  isManualPaymentForDate,
 };

@@ -42,6 +42,17 @@ const createMockTx = ({ customers = [], transactions = [], payments = [] }) => {
           })
           .sort((a, b) => new Date(a.date) - new Date(b.date) || new Date(a.createdAt) - new Date(b.createdAt));
       },
+      aggregate: async ({ where }) => {
+        const matched = transactions.filter((t) => {
+          if (where.userId && t.userId !== where.userId) return false;
+          if (where.customerId && t.customerId !== where.customerId) return false;
+          if (where.id?.not && t.id === where.id.not) return false;
+          if (where.date?.lt && !(new Date(t.date) < new Date(where.date.lt))) return false;
+          return true;
+        });
+        const total = matched.reduce((sum, t) => sum + (Number(t.totalAmount) || 0), 0);
+        return { _sum: { totalAmount: total } };
+      },
     },
     payment: {
       findFirst: async ({ where }) => {
@@ -56,11 +67,20 @@ const createMockTx = ({ customers = [], transactions = [], payments = [] }) => {
       findMany: async ({ where }) => {
         return payList.filter((p) => {
           if (where.customerId && p.customerId !== where.customerId) return false;
+          if (where.note?.contains && !(p.note || '').includes(where.note.contains)) return false;
           if (Array.isArray(where.OR)) {
             return where.OR.some((cond) => cond.note?.contains && (p.note || '').includes(cond.note.contains));
           }
           return true;
         });
+      },
+      aggregate: async ({ where }) => {
+        const matched = payList.filter((p) => {
+          if (where.customerId && p.customerId !== where.customerId) return false;
+          return true;
+        });
+        const total = matched.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+        return { _sum: { amount: total } };
       },
       create: async ({ data }) => {
         const created = { id: `pay_${payList.length + 1}`, ...data };
@@ -188,6 +208,99 @@ describe('AutoDeductOrderService (Pure Unit Tests — Trừ trọn ngày gần n
 
     expect(res).toBeNull();
     expect(mockTx._payments).toHaveLength(0);
+  });
+
+  it('5. Case thực tế Huyền Đô Nghĩa 18/12: sáng đã bấm thanh toán tay đủ 8.094.500đ cho ngày 17/12 -> chiều tạo đơn 18/12 (7.236.000đ) KHÔNG được tự trừ lại gây âm -859k', async () => {
+    const mockTx = createMockTx({
+      customers: [{ ...custOn, manualDebt: 0 }],
+      transactions: [
+        { id: 'tx_17_1', userId, customerId: custOn.id, date: '2026-12-17T00:00:00.000Z', createdAt: '2026-12-17T10:06:38.000Z', totalAmount: 1882500 },
+        { id: 'tx_17_2', userId, customerId: custOn.id, date: '2026-12-17T00:00:00.000Z', createdAt: '2026-12-17T10:12:03.000Z', totalAmount: 6212000 },
+        { id: 'tx_18_1', userId, customerId: custOn.id, date: '2026-12-18T00:00:00.000Z', createdAt: '2026-12-18T08:07:56.000Z', totalAmount: 7236000 },
+      ],
+      payments: [
+        {
+          id: 'pay_manual_17',
+          customerId: custOn.id,
+          amount: 8094500,
+          paidAt: '2026-12-17T23:17:28.000Z',
+          note: 'Thanh toán nợ ngày 17/12/2026',
+        },
+      ],
+    });
+
+    const res = await autoDeductPreviousOrderIfEnabled(mockTx, {
+      userId,
+      createdBy: userId,
+      customerId: custOn.id,
+      newTransactionId: 'tx_18_1',
+      newTransactionDate: '2026-12-18T00:00:00.000Z',
+    });
+
+    expect(res).toBeNull();
+    expect(mockTx._payments).toHaveLength(1);
+  });
+
+  it('6. Khách còn nợ cũ tháng trước nhưng sáng đã bấm thu tay đúng ngày 17/12/2026 -> chiều lên đơn 18/12 KHÔNG trừ trùng ngày 17/12', async () => {
+    const mockTx = createMockTx({
+      customers: [{ ...custOn, manualDebt: 50000000 }],
+      transactions: [
+        { id: 'tx_17_1', userId, customerId: custOn.id, date: '2026-12-17T00:00:00.000Z', createdAt: '2026-12-17T10:06:38.000Z', totalAmount: 8094500 },
+        { id: 'tx_18_1', userId, customerId: custOn.id, date: '2026-12-18T00:00:00.000Z', createdAt: '2026-12-18T08:07:56.000Z', totalAmount: 7236000 },
+      ],
+      payments: [
+        {
+          id: 'pay_manual_17',
+          customerId: custOn.id,
+          amount: 8094500,
+          paidAt: '2026-12-17T23:17:28.000Z',
+          note: 'Thanh toán nợ ngày 17/12/2026',
+        },
+      ],
+    });
+
+    const res = await autoDeductPreviousOrderIfEnabled(mockTx, {
+      userId,
+      createdBy: userId,
+      customerId: custOn.id,
+      newTransactionId: 'tx_18_1',
+      newTransactionDate: '2026-12-18T00:00:00.000Z',
+    });
+
+    expect(res).toBeNull();
+    expect(mockTx._payments).toHaveLength(1);
+  });
+
+  it('7. Sáng khách mới trả trước 1 phần (3.000.000đ trên 8.094.500đ ngày 17/12) -> chiều lên đơn 18/12 chỉ tự trừ phần nợ cũ còn thiếu 5.094.500đ', async () => {
+    const mockTx = createMockTx({
+      customers: [{ ...custOn, manualDebt: 0 }],
+      transactions: [
+        { id: 'tx_17_1', userId, customerId: custOn.id, date: '2026-12-17T00:00:00.000Z', createdAt: '2026-12-17T10:06:38.000Z', totalAmount: 8094500 },
+        { id: 'tx_18_1', userId, customerId: custOn.id, date: '2026-12-18T00:00:00.000Z', createdAt: '2026-12-18T08:07:56.000Z', totalAmount: 7236000 },
+      ],
+      payments: [
+        {
+          id: 'pay_partial_17',
+          customerId: custOn.id,
+          amount: 3000000,
+          paidAt: '2026-12-18T01:00:00.000Z',
+          note: 'Khách chuyển khoản trước',
+        },
+      ],
+    });
+
+    const res = await autoDeductPreviousOrderIfEnabled(mockTx, {
+      userId,
+      createdBy: userId,
+      customerId: custOn.id,
+      newTransactionId: 'tx_18_1',
+      newTransactionDate: '2026-12-18T00:00:00.000Z',
+    });
+
+    expect(res).not.toBeNull();
+    expect(res.payment.amount).toBe(5094500);
+    expect(res.payment.note).toContain('[autoDeductDate:17/12/2026]');
+    expect(noteIndicatesReturn(res.payment.note)).toBe(false);
   });
 });
 
