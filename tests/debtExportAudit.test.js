@@ -101,21 +101,37 @@ describe('Luồng Nghiệp Vụ: Kiểm toán dữ liệu xuất công nợ khá
       expect(duplicates.length).toBe(0);
     });
 
-    it('Bỏ qua các dòng tiền hàng ghi nhanh không có số lượng kg hoặc dòng thanh toán', () => {
-      const days = [
+    it('Bắt trùng 2 đơn Tiền hàng cùng số tiền trong ngày và bỏ qua đơn Tiền hàng khác tiền hoặc dòng thanh toán', () => {
+      const sameAmountDays = [
         {
-          dateKey: '19/09/2026',
-          displayDate: '19/09',
+          dateKey: '21/12/2026',
+          displayDate: '21/12',
           entries: [
-            { type: 'DELIVERY', name: 'TIỀN HÀNG', quantity: null, amount: 500000 },
-            { type: 'DELIVERY', name: 'TIỀN HÀNG', quantity: null, amount: 500000 },
+            { type: 'DELIVERY', name: 'TIỀN HÀNG', quantity: null, amount: 587000 },
+            { type: 'DELIVERY', name: 'TIỀN HÀNG', quantity: null, amount: 587000 },
+            { type: 'PAYMENT', name: 'ĐÃ THU', quantity: null, amount: 587000 },
+          ],
+        },
+      ];
+      const sameDups = detectDuplicateDayItems(sameAmountDays);
+      expect(sameDups.length).toBe(1);
+      expect(sameDups[0].groups[0].productName).toBe('Tiền hàng');
+      expect(sameDups[0].groups[0].isQuickDebt).toBe(true);
+      expect(sameDups[0].groups[0].amounts).toEqual([587000, 587000]);
+
+      // 2 đơn Tiền hàng KHÁC số tiền nhau -> KHÔNG báo trùng
+      const diffAmountDays = [
+        {
+          dateKey: '21/12/2026',
+          displayDate: '21/12',
+          entries: [
+            { type: 'DELIVERY', name: 'TIỀN HÀNG', quantity: null, amount: 340000 },
+            { type: 'DELIVERY', name: 'TIỀN HÀNG', quantity: null, amount: 690000 },
             { type: 'PAYMENT', name: 'ĐÃ THU', quantity: null, amount: 1000000 },
           ],
         },
       ];
-
-      const duplicates = detectDuplicateDayItems(days);
-      expect(duplicates.length).toBe(0);
+      expect(detectDuplicateDayItems(diffAmountDays).length).toBe(0);
     });
   });
 
@@ -397,6 +413,56 @@ describe('Luồng Nghiệp Vụ: Kiểm toán dữ liệu xuất công nợ khá
       expect(computeDuplicatesSignature(undefined)).toBe('');
       expect(computeDuplicatesSignature({})).toBe('');
       expect(computeDuplicatesSignature('invalid')).toBe('');
+    });
+
+    it('Case thực tế Gia Hưng cs2 ngày 21/12: phát hiện ngay 2 đơn Tiền hàng trùng 587.000đ và hiển thị đúng đơn vị VNĐ (không hiện kg)', () => {
+      const todayISO = new Date().toISOString();
+      const transactions = [
+        {
+          id: 'tx_gh_1',
+          customerId: 'cust_1',
+          date: todayISO,
+          totalAmount: 587000,
+          items: [{ productName: 'Tiền hàng', quantity: 1, price: 587000, amount: 587000 }],
+        },
+        {
+          id: 'tx_gh_2',
+          customerId: 'cust_1',
+          date: todayISO,
+          totalAmount: 587000,
+          items: [{ productName: 'Tiền hàng', quantity: 1, price: 587000, amount: 587000 }],
+        },
+        // Khách 2 có 2 đơn Tiền hàng khác số tiền -> không được báo trùng
+        {
+          id: 'tx_k2_1',
+          customerId: 'cust_2',
+          date: todayISO,
+          totalAmount: 340000,
+          items: [{ productName: 'Tiền hàng', quantity: 1, price: 340000, amount: 340000 }],
+        },
+        {
+          id: 'tx_k2_2',
+          customerId: 'cust_2',
+          date: todayISO,
+          totalAmount: 690000,
+          items: [{ productName: 'Tiền hàng', quantity: 1, price: 690000, amount: 690000 }],
+        },
+      ];
+
+      const duplicates = auditGlobalTransactionsForDuplicates({
+        transactions,
+        customers: mockCustomers,
+      });
+
+      expect(duplicates).toHaveLength(1);
+      expect(duplicates[0].customerId).toBe('cust_1');
+      expect(duplicates[0].groups[0].productName).toBe('Tiền hàng');
+      expect(duplicates[0].groups[0].isQuickDebt).toBe(true);
+      expect(duplicates[0].groups[0].amounts).toEqual([587000, 587000]);
+
+      const msg = buildGlobalAuditWarningMessage(duplicates);
+      expect(msg).toContain('587.000đ và 587.000đ');
+      expect(msg).not.toContain('587000kg');
     });
   });
 });
