@@ -20,8 +20,14 @@ const {
   learnProductAiAlias,
   learnProductAiAliasesBatch,
   matchProductFromAiAliases,
+  isPoisonedCustomerAlias,
+  isPoisonedProductAlias,
 } = require('../services/aiInvoiceParser');
 const { isFlexBackgroundEnabled } = require('../utils/aiInvoicePromptHelper');
+const {
+  normalizePreParsedInvoicePayload,
+  buildAiParseContextPayload,
+} = require('../utils/preParsedSubmissionHelper');
 const { logActivity } = require('../utils/activityLogger');
 const { autoDeductPreviousOrderIfEnabled } = require('../services/autoDeductOrderService');
 
@@ -2335,6 +2341,192 @@ const deleteAiAlias = async (req, res, next) => {
   }
 };
 
+/**
+ * Trả về gói ngữ cảnh danh bạ khách hàng, nhà cung cấp, món thịt và từ điển AI sạch (đã lọc alias nhiễm độc)
+ * phục vụ luồng phân tích hóa đơn cục bộ (0đ cước Gemini API).
+ */
+const getAiParseContext = async (req, res, next) => {
+  try {
+    const userId = req.effectiveUserId || req.workspaceOwnerId || req.user.id;
+    const includeRules = String(req.query?.includeRules || '').toLowerCase() === 'true';
+
+    const [customers, products, suppliers, customerAiAliases, productAiAliases] = await Promise.all([
+      prisma.customer.findMany({
+        where: { userId, isActive: true, isBadDebt: false },
+        select: { id: true, name: true, isActive: true, isBadDebt: true },
+      }),
+      prisma.product.findMany({
+        where: { userId, isActive: true },
+        select: { id: true, name: true, isActive: true },
+      }),
+      prisma.supplier.findMany({
+        where: { userId, isActive: true },
+        select: { id: true, name: true, isActive: true },
+      }),
+      prisma.customerAiAlias.findMany({
+        where: { userId },
+        orderBy: [{ usageCount: 'desc' }, { updatedAt: 'desc' }],
+      }).catch(() => []),
+      prisma.productAiAlias.findMany({
+        where: { userId },
+        orderBy: [{ usageCount: 'desc' }, { updatedAt: 'desc' }],
+      }).catch(() => []),
+    ]);
+
+    const safeCustomerAliases = (customerAiAliases || []).filter(
+      (a) => a && a.rawAlias && !isPoisonedCustomerAlias(a.rawAlias, a.customerId, customers, suppliers)
+    );
+    const safeProductAliases = (productAiAliases || []).filter(
+      (a) => a && a.rawAlias && !isPoisonedProductAlias(a.rawAlias, a.productId, products)
+    );
+
+    const data = buildAiParseContextPayload({
+      customers,
+      products,
+      suppliers,
+      safeCustomerAliases,
+      safeProductAliases,
+      includeRules,
+    });
+
+    return res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Nhận hàng loạt hóa đơn/video đã upload R2 kèm kết quả AI phân tích sẵn (preParsedResult):
+ * - Lưu rawAiResponse ngay khi tạo bản ghi StaffSubmission
+ * - Gọi lại parseStaffSubmission với nhánh tái sử dụng rawAiResponse (0đ cước Gemini API)
+ *   để tận dụng 100% logic hậu xử lý, khớp danh bạ và bảo toàn giá riêng (CustomerProductPrice).
+ */
+const submitPreParsedBatch = async (req, res, next) => {
+  try {
+    const userId = req.effectiveUserId || req.workspaceOwnerId || req.user.id;
+    const { items, linkToken, senderName, note, date } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new BadRequestError('Vui lòng gửi danh sách hóa đơn đã phân tích sẵn (items).');
+    }
+    if (items.length > 50) {
+      throw new BadRequestError('Mỗi đợt tối đa 50 hóa đơn để đảm bảo ổn định.');
+    }
+
+    // Nếu truyền linkToken (VD: BnBTEVxNYO5j-Vj9), gắn linkId để lịch sử nộp vẫn đồng bộ đầy đủ
+    let linkId = null;
+    if (linkToken && typeof linkToken === 'string' && linkToken.trim()) {
+      const link = await prisma.staffSubmissionLink.findFirst({
+        where: { token: linkToken.trim(), userId },
+        select: { id: true },
+      });
+      if (link) linkId = link.id;
+    }
+
+    const { dateYMD } = parseDayRangeVN(date);
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    const submissionDate = new Date(`${dateYMD}T${hh}:${mm}:${ss}+07:00`);
+
+    const createdOrExisting = [];
+    const newlyCreatedIds = [];
+    const seenUrlsInBatch = new Set();
+
+    for (const entry of items) {
+      const fileUrl = typeof entry?.fileUrl === 'string' ? entry.fileUrl.trim() : '';
+      if (!fileUrl || !/^https?:\/\//i.test(fileUrl)) {
+        throw new BadRequestError('Mỗi mục bắt buộc có fileUrl dạng http/https đã tải lên Cloudflare R2.');
+      }
+      if (seenUrlsInBatch.has(fileUrl)) continue;
+      seenUrlsInBatch.add(fileUrl);
+
+      const fileType =
+        String(entry?.fileType || '').toUpperCase() === 'VIDEO' ||
+        /\.(mp4|mov|qt|avi|webm|m4v|3gp|mkv)(\?|$)/i.test(fileUrl)
+          ? 'VIDEO'
+          : 'IMAGE';
+
+      // Chuẩn hóa chặt chẽ JSON phân tích sẵn (bỏ mọi trường lạ tránh kích hoạt nhầm regex)
+      let serializedRawAi;
+      try {
+        const normalizedPayload = normalizePreParsedInvoicePayload(entry?.preParsedResult, { fileType });
+        serializedRawAi = normalizedPayload.serializedJson;
+      } catch (normErr) {
+        throw new BadRequestError(`Dữ liệu preParsedResult không hợp lệ cho ${entry?.fileName || fileUrl}: ${normErr.message}`);
+      }
+
+      // Chống tạo bản ghi trùng lặp tuyệt đối theo fileUrl trong cùng workspace
+      const existing = await prisma.staffSubmission.findFirst({
+        where: { userId, fileUrl },
+        include: {
+          items: { orderBy: { createdAt: 'asc' } },
+          matchedCustomer: { select: { id: true, name: true } },
+        },
+      });
+      if (existing) {
+        createdOrExisting.push({ submission: existing, reusedExisting: true });
+        continue;
+      }
+
+      const submission = await prisma.staffSubmission.create({
+        data: {
+          userId,
+          linkId,
+          senderName: entry?.senderName || senderName || null,
+          note: entry?.note || note || null,
+          fileUrl,
+          fileType,
+          date: submissionDate,
+          status: 'PENDING',
+          rawAiResponse: serializedRawAi,
+        },
+      });
+      newlyCreatedIds.push(submission.id);
+      createdOrExisting.push({ submission, reusedExisting: false });
+    }
+
+    // Chạy hậu xử lý 0đ Gemini API cho các bản ghi mới tạo (tận dụng nhánh hasCachedRawAi của parseStaffSubmission)
+    const processedById = new Map();
+    for (const subId of newlyCreatedIds) {
+      const updated = await parseStaffSubmission(subId, { forceAi: false });
+      if (updated) {
+        processedById.set(subId, updated);
+      }
+    }
+
+    const resultItems = createdOrExisting.map(({ submission, reusedExisting }) => {
+      const finalSub = processedById.get(submission.id) || submission;
+      return {
+        id: finalSub.id,
+        fileUrl: finalSub.fileUrl,
+        fileType: finalSub.fileType,
+        status: finalSub.status,
+        detectedCustomerName: finalSub.detectedCustomerName || null,
+        matchedCustomerId: finalSub.matchedCustomerId || null,
+        matchedCustomerName: finalSub.matchedCustomer?.name || null,
+        itemCount: Array.isArray(finalSub.items) ? finalSub.items.length : 0,
+        aiError: finalSub.aiError || null,
+        reusedExisting,
+      };
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: `Đã tiếp nhận và hậu xử lý ${newlyCreatedIds.length} hóa đơn (0đ Gemini API).`,
+      data: {
+        date: dateYMD,
+        createdCount: newlyCreatedIds.length,
+        reusedCount: createdOrExisting.length - newlyCreatedIds.length,
+        submissions: resultItems,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getPublicLinkInfo,
   verifyLinkPin,
@@ -2358,4 +2550,6 @@ module.exports = {
   getAiAliases,
   createAiAlias,
   deleteAiAlias,
+  getAiParseContext,
+  submitPreParsedBatch,
 };

@@ -26,6 +26,12 @@ router.get('/ai-aliases', authenticateToken, resolveWorkspace, staffSubmissionCo
 router.post('/ai-aliases', authenticateToken, resolveWorkspace, staffSubmissionController.createAiAlias);
 router.delete('/ai-aliases/:type/:id', authenticateToken, resolveWorkspace, staffSubmissionController.deleteAiAlias);
 
+// Lấy gói ngữ cảnh danh bạ & từ điển phục vụ AI phân tích cục bộ (0đ cước Gemini API)
+router.get('/ai-context', authenticateToken, resolveWorkspace, staffSubmissionController.getAiParseContext);
+
+// Tiếp nhận hóa đơn đã phân tích sẵn (0đ cước Gemini API) và chạy hậu xử lý + giá riêng
+router.post('/pre-parsed', authenticateToken, resolveWorkspace, staffSubmissionController.submitPreParsedBatch);
+
 // Lấy danh sách hóa đơn nhân viên nộp (lọc theo ngày, trạng thái)
 router.get('/', authenticateToken, resolveWorkspace, staffSubmissionController.getStaffSubmissions);
 
