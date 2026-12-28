@@ -538,7 +538,8 @@ const getStaffSubmissions = async (req, res, next) => {
     const where = { userId };
 
     if (status === 'UNPROCESSED') {
-      where.status = { notIn: ['APPROVED', 'REJECTED'] };
+      // Loại trừ đơn đã duyệt, đã hủy và đơn trùng tự lọc (không tính vào danh sách chờ duyệt)
+      where.status = { notIn: ['APPROVED', 'REJECTED', 'DUPLICATE_SKIPPED'] };
     } else if (status && status !== 'ALL') {
       where.status = status;
     } else {
@@ -2488,9 +2489,21 @@ const submitPreParsedBatch = async (req, res, next) => {
     }
 
     // Chạy hậu xử lý 0đ Gemini API cho các bản ghi mới tạo (tận dụng nhánh hasCachedRawAi của parseStaffSubmission)
+    const forceDuplicateSkipped = Boolean(req.forceDuplicateSkipped || req.body?.forceDuplicateSkipped);
     const processedById = new Map();
     for (const subId of newlyCreatedIds) {
-      const updated = await parseStaffSubmission(subId, { forceAi: false });
+      let updated = await parseStaffSubmission(subId, { forceAi: false });
+      // Nếu là luồng lưu đơn trùng tự lọc -> khóa trạng thái DUPLICATE_SKIPPED để KHÔNG lọt vào danh sách Chờ duyệt
+      if (forceDuplicateSkipped && updated) {
+        updated = await prisma.staffSubmission.update({
+          where: { id: subId },
+          data: { status: 'DUPLICATE_SKIPPED' },
+          include: {
+            items: { orderBy: { createdAt: 'asc' } },
+            matchedCustomer: { select: { id: true, name: true } },
+          },
+        });
+      }
       if (updated) {
         processedById.set(subId, updated);
       }
@@ -2527,6 +2540,65 @@ const submitPreParsedBatch = async (req, res, next) => {
   }
 };
 
+/**
+ * Tiếp nhận các hóa đơn trùng đã bị Bot CV1 tự lọc (0đ cước Gemini API) và lưu ở trạng thái riêng DUPLICATE_SKIPPED
+ * để chủ buôn đối chiếu lại ở tab "Đơn trùng" mà KHÔNG lẫn vào danh sách Chờ duyệt.
+ */
+const submitPreParsedDuplicateBatch = async (req, res, next) => {
+  req.forceDuplicateSkipped = true;
+  return submitPreParsedBatch(req, res, next);
+};
+
+/**
+ * Khôi phục một đơn từ mục "Đơn trùng" (DUPLICATE_SKIPPED) về lại danh sách Chờ duyệt (READY_FOR_REVIEW)
+ * trong trường hợp chủ buôn kiểm tra thấy là 2 chuyến giao thật có số cân giống nhau.
+ */
+const restoreDuplicateSubmission = async (req, res, next) => {
+  try {
+    const userId = req.effectiveUserId || req.workspaceOwnerId || req.user.id;
+    const { id } = req.params;
+
+    const submission = await prisma.staffSubmission.findFirst({
+      where: { id, userId },
+    });
+    if (!submission) {
+      throw new NotFoundError('Không tìm thấy hóa đơn này.');
+    }
+
+    if (submission.status === 'APPROVED') {
+      throw new BadRequestError('Hóa đơn này đã được duyệt lên công nợ.');
+    }
+
+    // Dọn bỏ tiền tố [Đơn trùng tự lọc] khi khôi phục sang danh sách chờ duyệt
+    const cleanedNote = submission.note
+      ? submission.note.replace(/^\[Đơn trùng tự lọc\][^\n]*\n?/i, '').trim() || null
+      : null;
+
+    const updated = await prisma.staffSubmission.update({
+      where: { id },
+      data: {
+        status: 'READY_FOR_REVIEW',
+        note: cleanedNote,
+      },
+      include: {
+        link: { select: { id: true, name: true } },
+        matchedCustomer: { select: { id: true, name: true, phone: true, requireSignature: true } },
+        items: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+
+    emitWorkspaceEvent(userId, 'STAFF_SUBMISSION_UPDATED', { id, status: 'READY_FOR_REVIEW' });
+
+    return res.json({
+      success: true,
+      message: 'Đã khôi phục hóa đơn về danh sách Chờ duyệt.',
+      data: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getPublicLinkInfo,
   verifyLinkPin,
@@ -2552,4 +2624,6 @@ module.exports = {
   deleteAiAlias,
   getAiParseContext,
   submitPreParsedBatch,
+  submitPreParsedDuplicateBatch,
+  restoreDuplicateSubmission,
 };

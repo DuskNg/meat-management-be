@@ -32,6 +32,9 @@ router.get('/ai-context', authenticateToken, resolveWorkspace, staffSubmissionCo
 // Tiếp nhận hóa đơn đã phân tích sẵn (0đ cước Gemini API) và chạy hậu xử lý + giá riêng
 router.post('/pre-parsed', authenticateToken, resolveWorkspace, staffSubmissionController.submitPreParsedBatch);
 
+// Tiếp nhận hóa đơn trùng đã tự lọc (0đ cước Gemini API) vào mục riêng DUPLICATE_SKIPPED để chủ kiểm tra lại
+router.post('/pre-parsed-duplicates', authenticateToken, resolveWorkspace, staffSubmissionController.submitPreParsedDuplicateBatch);
+
 // Lấy danh sách hóa đơn nhân viên nộp (lọc theo ngày, trạng thái)
 router.get('/', authenticateToken, resolveWorkspace, staffSubmissionController.getStaffSubmissions);
 
@@ -49,6 +52,9 @@ router.post('/batch-reject', authenticateToken, resolveWorkspace, staffSubmissio
 
 // Quét lại hàng loạt các hóa đơn bị lỗi AI
 router.post('/batch-reparse', authenticateToken, resolveWorkspace, staffSubmissionController.batchReparseErrorSubmissions);
+
+// Khôi phục đơn trùng tự lọc sang danh sách Chờ duyệt
+router.post('/:id/restore-duplicate', authenticateToken, resolveWorkspace, staffSubmissionController.restoreDuplicateSubmission);
 
 // Bác bỏ/xóa hóa đơn
 router.post('/:id/reject', authenticateToken, resolveWorkspace, staffSubmissionController.rejectStaffSubmission);
